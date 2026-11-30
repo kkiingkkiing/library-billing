@@ -1,0 +1,4 @@
+# Python 3.12+
+-r library-server/requirements.txt
+pytest==9.0.3
+playwright==1.60.0

@@ -1,0 +1,20 @@
+@page
+@model Library.Billing.Pages.IndexModel
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Late Fee Calculator</title><style>
+*{box-sizing:border-box}body{margin:0;background:#eef7ff;color:#20364c;font:1rem system-ui,sans-serif}main{max-width:800px;margin:3rem auto;padding:0 1rem}section{background:white;border-radius:18px;padding:clamp(1rem,4vw,2rem)}label{display:block;font-weight:600}select,button{max-width:100%;font:inherit;padding:.65rem;margin:.4rem 0;border-radius:8px;border:1px solid #b7cbd8}button{background:#184767;color:white;cursor:pointer}
+</style></head><body><main><h1>Late Fee Calculator</h1><section>
+@if(Model.Error is not null){<p role="alert">@Model.Error</p>}
+@if(Model.Loans.Length > 0){
+<form method="get"><label for="loan">Returned loan</label><select name="loan" id="loan" required>
+@foreach(var item in Model.Loans){<option value="@item.Id" selected="@(item.Id == Model.Selected?.Id)">#@item.Id · @item.Title · Member @item.PatronId</option>}
+</select> <button>Review fee</button></form>
+}else if(Model.Error is null){<p>No returned loans yet.</p>}
+@if(Model.Fee is { } fee){
+<h2>@(Model.Selected!.Title)</h2><p>Due @fee.DueDate · Returned @fee.ReturnedDate</p>
+<p>@fee.DaysOverdue days overdue · <strong>@fee.Amount.ToString("F2", System.Globalization.CultureInfo.InvariantCulture) @fee.Currency</strong></p>
+@if(Model.Issued){<p role="status">Invoice issued for loan #@fee.LoanId.</p>}
+else{<form method="post">@Html.AntiForgeryToken()<input type="hidden" name="loan" value="@fee.LoanId"><button>Create invoice</button></form>}
+}
+</section></main></body></html>

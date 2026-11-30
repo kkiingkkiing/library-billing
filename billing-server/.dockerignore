@@ -1,0 +1,8 @@
+**/data
+**/bin
+**/obj
+**/*.db*
+**/.billing-service-token
+**/.env
+**/.DS_Store
+tests/

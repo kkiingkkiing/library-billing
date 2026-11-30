@@ -1,0 +1,60 @@
+{% extends "base.html" %}{% block content %}
+<div class="page-heading"><span class="eyebrow">THE COLLECTION</span><h1>Header</h1><p>
+  body body body body body<br>
+  body body body body body
+</p>
+</div>
+
+<form id="catalog-search" class="searchbar" method="get" action="/catalog">
+    <span aria-hidden="true">⌕</span>
+    <input aria-label="Browse books" name="q" value="{{ query }}" placeholder="Search by title or author" type="search">
+    <button>Search</button>
+</form>
+
+<p id="search-status" class="muted" role="status" aria-live="polite"></p>
+<div class="collection-heading">
+    <h2>{{ 'Search results' if query else 'All books' }} 
+        <span>{{ total }}</span>
+    </h2>
+    <a href="/catalog">View all</a>
+</div>
+    <div class="book-grid">{% for book in books %}
+        <article data-book-id="{{ book.id }}" class="book-tile" aria-label="{{ book.title }}">
+        <div class="cover-stage tone-{{ book.id % 6 }}">
+            <div class="book-cover {{ 'long-title' if book.title|length > 24 else '' }}">
+                <small>SHELF CLASSICS</small>
+                <strong>{{ book.title }}</strong>
+                <div class="cover-art" aria-hidden="true"></div>
+                <span>{{ book.author }}</span>
+            </div>
+        </div>
+        <div class="book-info">
+            <span class="availability {{ 'unavailable' if not book.available_copies else '' }}">
+                {{ 'Available · ' ~ book.available_copies ~ ' copies' if book.available_copies else 'All copies on loan' }}
+            </span>
+            <h3>{{ book.title }}</h3>
+            <p>{{ book.author }}</p>
+            <div class="book-actions">
+                <details><summary>Details</summary>
+                    <p>ISBN {{ book.isbn }}</p>
+                    <p>14-day loans · Up to 5 books</p>
+                </details>
+            <form method="post" action="/borrow"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="book_id" value="{{ book.id }}">
+                <input type="hidden" name="patron_id" value="{{ patron_id }}">
+                <button {{ 'disabled' if not book.available_copies else '' }}>{{ 'Borrow' if book.available_copies else 'On loan' }}</button>
+            </form>
+            </div>
+        </div>
+        </article>{% else %}
+        <div class="tile empty">
+            <h2>No books found.</h2>
+            <p>Try another title or author.</p>
+        </div>{% endfor %}
+</div>
+<nav id="catalog-pagination" class="pagination" aria-label="Catalog pages">
+    {% if page > 1 %}<a class="btn" href="{{ url_for('catalog.catalog', q=query, page=page-1) }}">Previous</a>{% endif %}
+    <span>Page {{ page }} of {{ pages }} · {{ total }} books</span>
+    {% if page < pages %}<a class="btn" href="{{ url_for('catalog.catalog', q=query, page=page+1) }}">Next</a>{% endif %}
+</nav>
+<script src="{{ url_for('static', filename='catalog-search.js') }}" defer></script>{% endblock %}

@@ -1,0 +1,69 @@
+# Library and Billing Integration
+
+A coursework-based library application extended into an AI-assisted learning project with a separate C# billing service. It demonstrates a small business workflow: borrow a book, return it, calculate a late fee, issue an invoice and record a simulated payment.
+
+## Scope and contribution
+
+The original Flask application and JSON API routes were supplied for coursework. Coursework work included functionality changes, testing, Docker configuration and GitHub Actions. The subsequent billing, authentication and operational extensions were developed with Codex assistance. This is learning-project experience, not paid development or an independently authored production financial system.
+
+## Run locally
+
+Prerequisites: Docker with Compose, and OpenSSL. From the project root, create a service credential only if `.env` does not already exist:
+
+```sh
+(umask 077; set -C; echo "BILLING_SERVICE_TOKEN=$(openssl rand -hex 32)" > .env)
+docker compose up --build -d --wait --wait-timeout 120
+```
+
+Open http://127.0.0.1:15050/catalog. Register an ID and a password of at least 10 characters. Open http://127.0.0.1:15050/billing-demo and select **Start sample loan → 3 days late → Return & finalize invoice → Pay in full (demo)**. The policy produces a USD 1.50 invoice for three late calendar days. Payment is simulated; no payment provider or money transfer is involved. A fresh installation uses separate persistent Docker volumes. `docker compose down` stops the services while retaining those volumes.
+
+## Service boundaries
+
+```text
+Browser -> Flask member application -> C# ASP.NET Core billing API
+                  |                              |
+              library.db                 billing.db (invoices/payments)
+                                                 |
+                                    Internal Flask reader -> library.db (read-only)
+```
+
+The Compose reader has its own worker pool, no published port and a read-only volume. It avoids billing callbacks competing for the same Flask workers that are waiting for billing responses. The host-only demo uses the simpler two-process arrangement.
+
+## Review the implementation
+
+| Concern | Implementation |
+| --- | --- |
+| Calendar-based fee policy | [LateFeeCalculator.cs](billing-server/Library.Billing/LateFeeCalculator.cs): USD 0.50/day, capped at USD 20, Toronto date handling |
+| Invoice and payment consistency | [InvoiceStore.cs](billing-server/Library.Billing/InvoiceStore.cs): integer cents in SQLite, unique invoice per loan, UUID payment keys, immediate transactions, conflict rejection |
+| Integration boundary | [billing_reader.py](library-server/backend/billing_reader.py): restricted read-only service API with a shared credential |
+| Member access | [auth.py](library-server/backend/auth.py), [csrf.py](library-server/backend/csrf.py): ownership checks, server-side sessions and CSRF checks |
+| Deployment | [compose.yaml](compose.yaml): loopback ports, persistent volumes, health checks and bounded logs |
+| Recovery | [operations_service.py](scripts/operations_service.py), [restore_drill.py](scripts/restore_drill.py): SQLite snapshots and isolated restore checks |
+
+The normal registration path hashes passwords. An explicitly enabled, loopback-only local testing mode permits plaintext test passwords; it is not enabled in Compose and must not be used with real credentials.
+
+## Timeout investigation
+
+During a recorded pre-release test, 16 requests at concurrency 4 all returned HTTP 504. The member Flask process had one worker and four threads. Its requests waited for C#, while C# called the same Flask process for loan data. The read-only service in Compose separates those callbacks from the waiting member requests. Repeating the same test after this change returned HTTP 200 for all 16 requests. These are historical local measurements, not a capacity guarantee or a new benchmark of this export.
+
+## Tests
+
+Use Python 3.12 and the .NET 10 SDK:
+
+```sh
+python3.12 -m venv .venv
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/playwright install chromium
+dotnet run --project billing-server/tests/Library.Billing.Checks
+sh test.sh -q
+```
+
+See `library-server/tests/`, `integration-tests/`, and `billing-server/tests/Library.Billing.Checks/`. Browser tests require Chromium. This export excludes existing databases, keys, backups and local execution environments.
+
+## Export validation (2026-11-30)
+
+The exported copy passed 23 Python tests with the existing local Python 3.9 environment. Three browser tests could not start because the required Playwright Chromium binary was absent; one test was deselected by the filter. The documented clean Python 3.12 setup, C# checks and Docker build were not rerun for this export. Docker was not running on the preparation host.
+
+## Limits
+
+Local demonstration only; payments are simulated. The host-only demo does not use the separate reader. Internet deployment requires further authentication and deployment review, TLS and secure cookies. Historical local load tests do not establish production capacity. The coursework foundation and original API routes are not claimed as independently authored work. Original course redistribution permission still needs confirmation before publishing this source publicly; no new license is granted here.

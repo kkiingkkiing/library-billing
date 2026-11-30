@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% macro money(value) %}{{ '$%.2f'|format(value) if value is not none else '—' }}{% endmacro %}
+{% block content %}
+<link rel="stylesheet" href="{{ url_for('static', filename='billing-demo.css') }}">
+<div class="billing-demo">
+<header><h1>Billing demo</h1><p>Try a sample return on its due date or a few days later. All payments are simulated in USD.</p></header>
+<form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+<input type="hidden" name="loan" value="{{ case.loan_id if case else 0 }}">
+{% if not case %}
+<button class="btn" name="action" value="start">Start sample loan</button>
+{% else %}
+<section class="demo-card">
+<small>Sample loan #{{ case.loan_id }} · Member {{ case.patron_id }}</small>
+<h2>{{ case.title }}</h2>
+<p>Due <strong>{{ case.due }}</strong> · Demo date <strong>{{ case.demo_date }}</strong>{% if case.return_date %} · Returned <strong>{{ case.return_date[:10] }}</strong>{% endif %}</p>
+<fieldset><legend>Set demo date</legend>
+{% for offset,label in [('0','Due date'),('1','1 day late'),('3','3 days late')] %}
+<button class="btn" name="action" value="{{ offset }}">{{ label }}</button>
+{% endfor %}</fieldset>
+<dl>
+<div><dt>Estimated fee</dt><dd>{{ money(quote.amount if quote else none) }}</dd></div>
+<div><dt>Final invoice</dt><dd>{{ money(details.invoice.amount if details else none) }}</dd></div>
+<div><dt>Remaining balance</dt><dd>{{ money(details.balance if details else none) }}</dd></div>
+</dl>
+{% if not case.return_date %}
+<button class="btn" name="action" value="return">Return &amp; finalize invoice</button>
+{% elif not details %}
+<button class="btn" name="action" value="return">Retry invoice</button>
+{% elif details.status == 'unpaid' %}
+<p>Unpaid</p><button class="btn" name="action" value="pay">Pay in full (demo)</button>
+{% else %}
+<p>{{ 'Paid' if details.payment else 'No payment required' }}</p>
+<button class="btn" name="action" value="start">Start another sample</button>
+{% endif %}
+</section>
+{% endif %}
+</form>
+</div>
+{% endblock %}

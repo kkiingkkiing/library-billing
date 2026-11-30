@@ -1,0 +1,9 @@
+.billing-demo{max-width:800px;margin:2rem auto;color:#20364c}
+.billing-demo header p,.demo-card small{color:#4d6275}
+.demo-card{margin-top:1.5rem;padding:clamp(1rem,4vw,2rem);background:white;border-radius:18px}
+.demo-card h2{margin:.4rem 0}
+.demo-card fieldset{border:0;margin:1.5rem 0;padding:0}
+.demo-card legend{font-weight:650;margin-bottom:.5rem}
+.demo-card fieldset button{background:#edf4fc;color:#184767;margin:.2rem .2rem .2rem 0}
+.demo-card dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:1rem;border-block:1px solid #dce9f5;padding:1.2rem 0}
+.demo-card dd{margin:.3rem 0;font-size:1.7rem;font-weight:650;font-variant-numeric:tabular-nums}

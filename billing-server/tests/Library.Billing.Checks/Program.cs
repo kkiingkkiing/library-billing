@@ -1,0 +1,173 @@
+// 청구 서비스의 계산, 중복 방지, 저장 안정성을 검사하는 실행 프로그램입니다.
+using Library.Billing;
+
+var due = new DateOnly(2026, 11, 22);
+void Check(bool condition, string name)
+{
+    if (!condition) throw new Exception(name);
+    Console.WriteLine($"PASS {name}");
+}
+// 연체료 규칙과 Toronto 날짜 변환을 검사합니다.
+Check(LateFeeCalculator.Calculate(due, due).Amount == 0m, "due day is free");
+Check(LateFeeCalculator.Calculate(due, due.AddDays(-1)).Amount == 0m, "early return is free");
+Check(LateFeeCalculator.Calculate(due, due.AddDays(3)).Amount == 1.50m, "three calendar days");
+Check(LateFeeCalculator.Calculate(due, due.AddDays(100)).Amount == 20m, "fee cap");
+var instant = DateTimeOffset.Parse("2026-11-23T00:30:00Z");
+Check(LateFeeCalculator.TorontoDate(instant) == due, "UTC next day is still Toronto due day");
+Check(LateFeeCalculator.TorontoDate(DateTimeOffset.Parse("2026-03-08T07:30:00Z"))
+    == new DateOnly(2026, 3, 8), "DST date");
+// 운영 데이터 대신 임시 DB에서 검사합니다.
+var path = Path.Combine(Path.GetTempPath(), $"billing-check-{Guid.NewGuid()}.db");
+try
+{
+    var store = new InvoiceStore(path);
+    Check(store.JournalMode == "wal", "WAL enabled");
+    Console.WriteLine($"SQLite native version {store.SqliteVersion}");
+    var invoice = new Invoice(1, "123456", "2026-11-20", "2026-11-23", 3, 1.50m, "USD");
+    // 동시 청구 요청에도 청구서가 하나만 유지되는지 확인합니다.
+    Parallel.For(0, 12, _ => store.CreateOrGet(invoice));
+    Check(store.Find(1) == invoice, "concurrent duplicate requests preserve one invoice");
+    Check(store.CreateOrGet(invoice with { Amount = 10m }) == invoice, "finalized amount stays fixed");
+    Check(new InvoiceStore(path).Find(1) == invoice, "invoice survives store restart");
+    void Reject(Action action, int status, string name)
+    {
+        try { action(); throw new Exception($"Expected rejection: {name}"); }
+        catch (BillingException error) { Check(error.StatusCode == status, name); }
+    }
+    // 잘못된 금액, 요청 ID, 통화를 거절하는지 확인합니다.
+    Reject(() => store.CreateOrGet(invoice with { LoanId = 2, Amount = 1.005m }), 400, "fractional cents rejected");
+    Reject(() => store.Pay(1, "invalid", 1.5m, "USD"), 400, "invalid request ID rejected");
+    Reject(() => store.Pay(1, Guid.NewGuid().ToString(), -1m, "USD"), 400, "negative payment rejected");
+    Reject(() => store.Pay(1, Guid.NewGuid().ToString(), 1.505m, "USD"), 400, "payment precision rejected");
+    Reject(() => store.Pay(1, Guid.NewGuid().ToString(), 1.5m, "CAD"), 400, "wrong currency rejected");
+    Reject(() => store.Pay(1, Guid.NewGuid().ToString(), 1m, "USD"), 409, "partial payment rejected");
+    Reject(() => store.Pay(1, Guid.NewGuid().ToString(), 2m, "USD"), 409, "overpayment rejected");
+    Reject(() => store.Pay(999, Guid.NewGuid().ToString(), 1m, "USD"), 404, "missing invoice rejected");
+    // 동일하거나 서로 다른 요청 ID로 동시에 납부해도 한 번만 기록되는지 확인합니다.
+    var request = Guid.NewGuid().ToString();
+    Parallel.For(0, 12, _ => store.Pay(1, request, 1.5m, "USD"));
+    var paid = store.FindPayment(request)!;
+    Check(paid.Amount == 1.5m && store.Details(1)!.Balance == 0m, "same-key concurrent payment applied once");
+    Check(new InvoiceStore(path).Pay(1, request.ToUpperInvariant(), 1.5m, "USD") == paid, "restart and response-loss retry returns original receipt");
+    Reject(() => store.Pay(1, request, 2m, "USD"), 409, "same key different amount rejected");
+    Reject(() => store.Pay(2, request, 1.5m, "USD"), 409, "same key different loan rejected");
+    Reject(() => store.Pay(1, Guid.NewGuid().ToString(), 1.5m, "USD"), 409, "paid invoice rejects new request key");
+    store.CreateOrGet(invoice with { LoanId = 2 });
+    int successes = 0, conflicts = 0;
+    Parallel.For(0, 12, _ => {
+        try { store.Pay(2, Guid.NewGuid().ToString(), 1.5m, "USD"); Interlocked.Increment(ref successes); }
+        catch (BillingException error) when (error.StatusCode == 409) { Interlocked.Increment(ref conflicts); }
+    });
+    Check(successes == 1 && conflicts == 11, "different-key concurrent payments have one winner");
+    // 0원 청구서의 상태와 납부 거절을 확인합니다.
+    store.CreateOrGet(invoice with { LoanId = 3, Amount = 0, DaysOverdue = 0 });
+    Check(store.Details(3)!.Status == "no_payment_required", "zero invoice is not unpaid");
+    Reject(() => store.Pay(3, Guid.NewGuid().ToString(), 0m, "USD"), 400, "zero invoice cannot be paid");
+    // 저장 중 고의로 오류를 발생시켜 롤백과 재시도를 확인합니다.
+    store.CreateOrGet(invoice with { LoanId = 4 });
+    using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path}"))
+    {
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "CREATE TRIGGER fail_payment AFTER INSERT ON payments WHEN NEW.loan_id=4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END";
+        command.ExecuteNonQuery();
+        var failedRequest = Guid.NewGuid().ToString();
+        try { store.Pay(4, failedRequest, 1.5m, "USD"); throw new Exception("Expected injected failure"); }
+        catch (Microsoft.Data.Sqlite.SqliteException) { }
+        Check(store.FindPayment(failedRequest) is null && store.Details(4)!.Balance == 1.5m, "failed insert rolls back with unchanged balance");
+        command.CommandText = "DROP TRIGGER fail_payment"; command.ExecuteNonQuery();
+        Check(store.Pay(4, failedRequest, 1.5m, "USD").Amount == 1.5m, "retry after rollback succeeds");
+    }
+    using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path}"))
+    {
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "PRAGMA synchronous";
+        Check((long)command.ExecuteScalar()! == 2, "FULL durability retained");
+        using var transaction = connection.BeginTransaction(deferred: false);
+        command.Transaction = transaction;
+        command.CommandText = "UPDATE invoices SET amount_cents=200 WHERE loan_id=3";
+        command.ExecuteNonQuery();
+        Check(store.Details(3)!.Invoice.Amount == 0, "WAL reader sees committed data while writer holds transaction");
+        transaction.Rollback();
+    }
+    var asyncKey = Guid.NewGuid().ToString();
+    store.CreateOrGet(invoice with { LoanId = 10, PatronId = "654321" });
+    var receipts = await Task.WhenAll(Enumerable.Range(0, 24).Select(_ => Task.Run(() =>
+        store.PayAsync(10, asyncKey, 1.5m, "USD", CancellationToken.None))));
+    Check(receipts.All(x => x == receipts[0]), "async writer queue preserves concurrent payment idempotency");
+    using (var cancelled = new CancellationTokenSource())
+    {
+        cancelled.Cancel();
+        try { await store.PayAsync(4, Guid.NewGuid().ToString(), 1.5m, "USD", cancelled.Token); throw new Exception("Expected cancellation"); }
+        catch (OperationCanceledException) { }
+        Check(store.Details(4)!.Payment is not null, "cancelled admission leaves existing payment unchanged");
+    }
+    Check(store.List("999999").Count == 0 && store.List("123456").Count == 4, "member invoice filtering");
+    store.CreateOrGet(invoice with { LoanId = 5 });
+    store.CreateOrGet(invoice with { LoanId = 6, PatronId = "654321" });
+    var listing = store.List("123456");
+    Check(listing.Select(x => x.Invoice.LoanId).SequenceEqual(new[] { 5, 4, 3, 2, 1 }),
+        "joined list preserves member filter and descending order");
+    Check(listing.All(x => x == store.Details(x.Invoice.LoanId)) && store.Details(999) is null,
+        "joined detail and list agree including absent invoice");
+    Check(listing[0].Payment is null && listing[0].Balance == 1.5m && listing[0].Status == "unpaid"
+        && listing[^1].Payment == paid && listing[^1].Status == "paid"
+        && listing[2].Status == "no_payment_required", "left join preserves unpaid, paid and zero-fee rows");
+    using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path}"))
+    {
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "EXPLAIN QUERY PLAN SELECT i.loan_id, p.request_id FROM invoices i LEFT JOIN payments p ON p.loan_id=i.loan_id WHERE i.patron_id='123456' ORDER BY i.loan_id DESC";
+        using var rows = command.ExecuteReader();
+        var plans = new List<string>();
+        while (rows.Read()) plans.Add(rows.GetString(3));
+        Check(plans.Any(x => x.Contains("ix_invoices_patron_loan"))
+            && !plans.Any(x => x.Contains("TEMP B-TREE")), "member lookup uses index without temporary sort");
+    }
+
+}
+finally
+{
+    Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+    File.Delete(path);
+}
+
+// DB가 사라졌을 때 상태 점검이 새 DB를 만들지 않고 실패하는지 확인합니다.
+var healthPath = Path.Combine(Path.GetTempPath(), $"billing-health-{Guid.NewGuid()}.db");
+try
+{
+    var healthStore = new InvoiceStore(healthPath);
+    healthStore.CheckHealth();
+    Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+    File.Delete(healthPath);
+    try { healthStore.CheckHealth(); throw new Exception("Missing database health should fail"); }
+    catch (Microsoft.Data.Sqlite.SqliteException) { }
+    Check(!File.Exists(healthPath), "health does not recreate missing database");
+}
+finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); File.Delete(healthPath); }
+
+// 대기열 상한, 시간 제한, 연결 취소 후 처리권 반환을 검사합니다.
+using (var gate = new BillingWorkLimiter(1, 1, TimeSpan.FromSeconds(1)))
+{
+    var active = await gate.EnterAsync(CancellationToken.None);
+    using var cancellation = new CancellationTokenSource();
+    var waiting = gate.EnterAsync(cancellation.Token).AsTask();
+    Check(gate.Statistics!.CurrentQueuedCount == 1, "request waits asynchronously in bounded queue");
+    try { await gate.EnterAsync(CancellationToken.None); throw new Exception("Expected queue rejection"); }
+    catch (BillingException error) { Check(error.StatusCode == 503 && error.RetryAfterSeconds == 1, "full queue returns retryable 503"); }
+    cancellation.Cancel();
+    try { await waiting; throw new Exception("Expected cancelled wait"); }
+    catch (OperationCanceledException) { }
+    Check(gate.Statistics!.CurrentQueuedCount == 0, "cancelled request leaves queue");
+    active.Dispose();
+    using var next = await gate.EnterAsync(CancellationToken.None);
+    Check(next.IsAcquired, "permit reusable after cancellation");
+}
+using (var gate = new BillingWorkLimiter(1, 1, TimeSpan.FromMilliseconds(50)))
+{
+    using var active = await gate.EnterAsync(CancellationToken.None);
+    try { await gate.EnterAsync(CancellationToken.None); throw new Exception("Expected wait timeout"); }
+    catch (BillingException error) { Check(error.StatusCode == 503, "expired queue wait returns 503"); }
+    Check(gate.Statistics!.CurrentQueuedCount == 0, "expired request leaves queue");
+}

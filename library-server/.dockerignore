@@ -1,0 +1,17 @@
+.git
+.venv
+.tools
+node_modules
+*.db
+__pycache__
+.pytest_cache
+
+docs
+archive
+.DS_Store
+
+backend/data/
+data/
+tests/
+**/.env
+**/.billing-service-token

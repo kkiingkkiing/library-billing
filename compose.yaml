@@ -1,0 +1,63 @@
+services:
+  library:
+    restart: unless-stopped
+    mem_limit: 256m
+    logging: &bounded-logs
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+    healthcheck: &library-health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=4).read()"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    image: project-lib-library:local
+    build: ./library-server
+    ports:
+      - "127.0.0.1:${LIBRARY_PORT:-15050}:5000"
+    environment:
+      BILLING_BASE_URL: http://billing:8080
+      BillingServiceToken: ${BILLING_SERVICE_TOKEN:?Set BILLING_SERVICE_TOKEN in .env}
+    volumes:
+      - library-data:/data
+  library-reader:
+    restart: unless-stopped
+    mem_limit: 128m
+    logging: *bounded-logs
+    healthcheck: *library-health
+    image: project-lib-library:local
+    build: ./library-server
+    command: ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "1", "--threads", "4", "backend.billing_reader:create_billing_reader()"]
+    environment:
+      BillingServiceToken: ${BILLING_SERVICE_TOKEN:?Set BILLING_SERVICE_TOKEN in .env}
+    volumes:
+      - library-data:/data:ro
+    depends_on:
+      library:
+        condition: service_healthy
+  billing:
+    restart: unless-stopped
+    mem_limit: 512m
+    logging: *bounded-logs
+    healthcheck:
+      test: ["CMD", "dotnet", "Library.Billing.dll", "--health-check"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    depends_on:
+      library-reader:
+        condition: service_healthy
+    image: project-lib-billing:local
+    build: ./billing-server
+    ports:
+      - "127.0.0.1:${BILLING_PORT:-15051}:8080"
+    environment:
+      LibraryBaseUrl: http://library-reader:5000/
+      BillingServiceToken: ${BILLING_SERVICE_TOKEN:?Set BILLING_SERVICE_TOKEN in .env}
+      LocalPublishedPort: "true"
+    volumes:
+      - billing-data:/data
+volumes:
+  library-data:
+  billing-data:

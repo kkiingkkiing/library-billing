@@ -1,0 +1,20 @@
+{% extends 'base.html' %}
+{% block content %}
+<section class="tile auth-card">
+  <span class="eyebrow">YOUR LIBRARY ACCOUNT</span>
+  <h1>{{ 'Create an account' if register else 'Welcome back' }}</h1>
+  <p>{{ 'Borrow books and manage your loans in one place.' if register else 'Log in to see your loans and billing.' }}</p>
+  {% if error %}<p role="alert" class="flash error">{{ error }}</p>{% endif %}
+  {% set local_test = config.LOCAL_TEST_AUTH and request.remote_addr in ('127.0.0.1', '::1') %}
+  {# Original input constraints: ID minlength=2; password minlength=10. Disabled in local test mode. #}
+  <form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    {# Email input retained for later:
+    <div class="form-group"><label for="email">Email</label><input id="email" name="email" type="email" autocomplete="email" maxlength="254" required></div>
+    #}
+    <div class="form-group"><label for="username">ID</label><input id="username" name="username" type="text" autocomplete="username" {% if not local_test %}minlength="2"{% endif %} maxlength="254" required></div>
+    <div class="form-group"><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="{{ 'new-password' if register else 'current-password' }}" {% if register and not local_test %}minlength="10"{% endif %} maxlength="128" required>{% if register %}<small>{{ 'Local testing: any non-empty ID and password.' if local_test else 'Use at least 10 characters.' }}</small>{% endif %}</div>
+    <button>{{ 'Create account' if register else 'Log in' }}</button>
+  </form>
+  <p><a href="{{ '/login' if register else '/register' }}">{{ 'Already registered? Log in' if register else 'New here? Create an account' }}</a></p>
+</section>
+{% endblock %}

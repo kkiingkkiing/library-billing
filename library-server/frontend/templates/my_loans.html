@@ -1,0 +1,36 @@
+{% extends "base.html" %}{% block content %}
+<div class="page-heading">
+    <span class="eyebrow">YOUR READING SPACE</span>
+    <h1>Your current chapters.</h1>
+    <p>Check your due dates and estimated fees, and return books when you are ready.</p>
+</div>
+<p id="notice" role="status" aria-live="polite"></p>
+{% if demo_clock %}<p><a href="/billing-demo">Open billing demo</a></p>{% endif %}
+<div class="account-tiles">
+    <section class="account-tile" aria-label="Active loans">
+        <div class="collection-heading">
+            <h2>My loans</h2>
+            <a href="/catalog">Find your next read</a>
+        </div>
+<div id="active-loans" class="loan-grid"></div>
+</section>
+
+<section class="account-tile" aria-label="Returned books">
+    <div class="collection-heading">
+        <h2>Returned books</h2>
+    </div>
+    <p class="muted">Your borrowing history · calendar days (Toronto)</p>
+    <div id="returned-history" class="loan-grid">
+
+    </div>
+</section>
+
+    <section class="account-tile" aria-label="My invoices">
+        <div class="collection-heading">
+            <h2>My invoices</h2>
+        </div>
+        <div id="invoices" class="loan-grid"></div>
+    </section>
+</div>
+<script>window.billingConfig = {prefix:'/billing-service',member:{{ patron_id|tojson }}};</script>
+<script src="{{ url_for('billing.script') }}"></script>{% endblock %}

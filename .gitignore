@@ -1,0 +1,16 @@
+.env
+.venv/
+.tools/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.db
+*.db-*
+**/bin/
+**/obj/
+.billing-service-token
+var/
+tmp/
+output/
+
+.DS_Store
