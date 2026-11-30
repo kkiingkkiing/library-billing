@@ -16,6 +16,7 @@ services:
     ports:
       - "127.0.0.1:${LIBRARY_PORT:-15050}:5000"
     environment:
+      LIBRARY_DEMO_CLOCK: ${LIBRARY_DEMO_CLOCK:-0}
       BILLING_BASE_URL: http://billing:8080
       BillingServiceToken: ${BILLING_SERVICE_TOKEN:?Set BILLING_SERVICE_TOKEN in .env}
     volumes:

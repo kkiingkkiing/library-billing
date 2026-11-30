@@ -12,8 +12,10 @@ Prerequisites: Docker with Compose, and OpenSSL. From the project root, create a
 
 ```sh
 (umask 077; set -C; echo "BILLING_SERVICE_TOKEN=$(openssl rand -hex 32)" > .env)
-docker compose up --build -d --wait --wait-timeout 120
+LIBRARY_DEMO_CLOCK=1 docker compose up --build -d --wait --wait-timeout 120
 ```
+
+The command explicitly enables the sample-date billing demo; without `LIBRARY_DEMO_CLOCK=1`, `/billing-demo` intentionally returns 404. Normal borrowing and returns remain available.
 
 Open http://127.0.0.1:15050/catalog. Register an ID and a password of at least 10 characters. Open http://127.0.0.1:15050/billing-demo and select **Start sample loan → 3 days late → Return & finalize invoice → Pay in full (demo)**. The policy produces a USD 1.50 invoice for three late calendar days. Payment is simulated; no payment provider or money transfer is involved. A fresh installation uses separate persistent Docker volumes. `docker compose down` stops the services while retaining those volumes.
 
@@ -62,7 +64,18 @@ See `library-server/tests/`, `integration-tests/`, and `billing-server/tests/Lib
 
 ## Export validation (2026-11-30)
 
-The exported copy passed 23 Python tests with the existing local Python 3.9 environment. Three browser tests could not start because the required Playwright Chromium binary was absent; one test was deselected by the filter. The documented clean Python 3.12 setup, C# checks and Docker build were not rerun for this export. Docker was not running on the preparation host.
+The exported copy passed 23 Python tests with the existing local Python 3.9 environment. Three browser tests could not start because the required Playwright Chromium binary was absent; one test was deselected by the filter. The standalone C# check suite and full browser suite were not rerun in that pass. A subsequent clean-clone Docker validation is recorded below.
+
+## Clean-clone Docker validation (2026-11-30)
+
+Downloaded the published repository into a fresh directory and used separate Compose project volumes, image tags and loopback ports. The library was started and checked **before** starting the reader and billing services.
+
+- Library alone: 10 checks passed, including catalog/health, fresh user storage, password hashing, registration/login, borrowing/returning and inventory decrement/restoration. The database includes a built-in sample loan, so checks scope new loan records to the test member.
+- Billing after the library: six HTTP checks passed for the sample page, sample loan, three-day USD 1.50 fee, invoice creation, simulated payment and retry.
+- A separate read-only database check confirmed exactly one invoice and one payment, both 150 cents, after the repeated payment request.
+- All three services reported healthy.
+
+This run found that the documented sample page returned 404 because the demo-date feature was disabled. Compose now accepts `LIBRARY_DEMO_CLOCK` (default `0`); the quick-start command above explicitly sets it to `1`. The billing flow passed after this configuration correction. Application source was unchanged. These are HTTP and database smoke checks, not visual browser validation or a capacity benchmark.
 
 ## Limits
 
