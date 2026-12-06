@@ -25,6 +25,7 @@ public static class InvoiceXml
             new XAttribute("invoiceId", id),
             new XElement("loanId", invoice.LoanId),
             new XElement("patronId", invoice.PatronId),
+            new XElement("issuedAtUtc", details.IssuedAt),
             new XElement("dueDate", invoice.DueDate),
             new XElement("returnedDate", invoice.ReturnedDate),
             new XElement("daysOverdue", invoice.DaysOverdue),
