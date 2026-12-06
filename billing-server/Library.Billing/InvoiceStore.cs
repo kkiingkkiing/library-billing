@@ -1,15 +1,30 @@
 // Stores and retrieves invoices and simulated payments in SQLite.
 using Microsoft.Data.Sqlite;
 using System.Globalization;
+using System.Text.Json.Serialization;
 namespace Library.Billing;
+
+public sealed record FeePolicy(string Version, int DailyRateCents, int MaximumFeeCents, string Currency)
+{
+    public static FeePolicy Current { get; } = new("toronto-calendar-usd-v1", 50, 2000, "USD");
+}
 
 // Represents an invoice, its payment, balance, and status.
 public record Invoice(int LoanId, string PatronId, string DueDate, string ReturnedDate,
-    int DaysOverdue, decimal Amount, string Currency)
+    int DaysOverdue, decimal Amount, string Currency,
+    [property: JsonIgnore] string PolicyVersion,
+    [property: JsonIgnore] int DailyRateCents,
+    [property: JsonIgnore] int MaximumFeeCents)
 {
-    public decimal DailyRate => 0.50m;
-    public decimal MaximumFee => 20m;
-    public string Policy => "toronto-calendar-usd-v1";
+    public Invoice(int loanId, string patronId, string dueDate, string returnedDate,
+        int daysOverdue, decimal amount, string currency)
+        : this(loanId, patronId, dueDate, returnedDate, daysOverdue, amount, currency,
+            FeePolicy.Current.Version, FeePolicy.Current.DailyRateCents,
+            FeePolicy.Current.MaximumFeeCents) { }
+
+    public decimal DailyRate => DailyRateCents / 100m;
+    public decimal MaximumFee => MaximumFeeCents / 100m;
+    public string Policy => PolicyVersion;
 }
 
 public record Payment(string RequestId, int LoanId, decimal Amount, string Currency, string PaidAt);
@@ -27,7 +42,7 @@ public sealed class BillingException(int statusCode, string message, int? retryA
 
 public sealed class InvoiceStore : IDisposable
 {
-    private const int CurrentSchemaVersion = 1;
+    private const int CurrentSchemaVersion = 2;
     private readonly string connectionString;
     private readonly BillingWorkLimiter writes = new(1, 256, TimeSpan.FromSeconds(2));
     public string SqliteVersion { get; }
@@ -111,18 +126,27 @@ public sealed class InvoiceStore : IDisposable
         while (version < CurrentSchemaVersion)
         {
             version++;
-            ApplyMigration(connection, transaction, version);
+            ApplyMigration(command, version);
             command.CommandText = $"PRAGMA user_version={version}";
             command.ExecuteNonQuery();
         }
         transaction.Commit();
     }
 
-    private static void ApplyMigration(SqliteConnection connection, SqliteTransaction transaction, int version)
+    private static void ApplyMigration(SqliteCommand command, int version)
     {
-        // Future schema changes are applied here in ascending version order.
-        if (version != CurrentSchemaVersion)
-            throw new InvalidOperationException($"No migration is defined for schema version {version}.");
+        if (version == 2)
+        {
+            command.CommandText = """
+                ALTER TABLE invoices ADD COLUMN policy_version TEXT NOT NULL DEFAULT 'toronto-calendar-usd-v1';
+                ALTER TABLE invoices ADD COLUMN daily_rate_cents INTEGER NOT NULL DEFAULT 50;
+                ALTER TABLE invoices ADD COLUMN max_fee_cents INTEGER NOT NULL DEFAULT 2000;
+                UPDATE invoices SET policy_version='toronto-calendar-usd-v1', daily_rate_cents=50, max_fee_cents=2000;
+                """;
+            command.ExecuteNonQuery();
+            return;
+        }
+        throw new InvalidOperationException($"No migration is defined for schema version {version}.");
     }
 
     // Opens a database connection and enables foreign-key checks.
@@ -147,25 +171,30 @@ public sealed class InvoiceStore : IDisposable
         using var connection = Open();
         using var command = connection.CreateCommand();
         command.CommandText = """
-            SELECT loan_id, patron_id, due_date, returned_date, days_overdue, amount_cents, currency
+            SELECT loan_id, patron_id, due_date, returned_date, days_overdue, amount_cents, currency,
+                   policy_version, daily_rate_cents, max_fee_cents
             FROM invoices WHERE loan_id = $id
             """;
         command.Parameters.AddWithValue("$id", loanId);
         using var row = command.ExecuteReader();
         return row.Read() ? new(row.GetInt32(0), row.GetString(1), row.GetString(2),
-            row.GetString(3), row.GetInt32(4), row.GetInt64(5) / 100m, row.GetString(6)) : null;
+            row.GetString(3), row.GetInt32(4), row.GetInt64(5) / 100m, row.GetString(6),
+            row.GetString(7), row.GetInt32(8), row.GetInt32(9)) : null;
     }
 
     // Saves an invoice without replacing an existing one when duplicate requests arrive.
     public Invoice CreateOrGet(Invoice invoice)
     {
-        if (invoice.Amount < 0 || invoice.Amount > 20 || invoice.Amount * 100 != decimal.Truncate(invoice.Amount * 100))
+        if (invoice.Amount < 0 || invoice.Amount > invoice.MaximumFee || invoice.Amount * 100 != decimal.Truncate(invoice.Amount * 100)
+            || invoice.DailyRateCents < 0 || invoice.MaximumFeeCents < 0 || string.IsNullOrWhiteSpace(invoice.PolicyVersion)
+            || string.IsNullOrWhiteSpace(invoice.Currency))
             throw new BillingException(400, "Invalid invoice amount.");
         using var connection = Open();
         using var command = connection.CreateCommand();
         command.CommandText = """
-            INSERT INTO invoices (loan_id,patron_id,due_date,returned_date,days_overdue,amount_cents,currency,issued_at)
-            VALUES ($id,$patron,$due,$returned,$days,$cents,$currency,$issued)
+            INSERT INTO invoices (loan_id,patron_id,due_date,returned_date,days_overdue,amount_cents,currency,issued_at,
+                                  policy_version,daily_rate_cents,max_fee_cents)
+            VALUES ($id,$patron,$due,$returned,$days,$cents,$currency,$issued,$policy,$rate,$maximum)
             ON CONFLICT(loan_id) DO NOTHING;
             """;
         command.Parameters.AddWithValue("$id", invoice.LoanId);
@@ -176,6 +205,9 @@ public sealed class InvoiceStore : IDisposable
         command.Parameters.AddWithValue("$cents", checked((long)(invoice.Amount * 100m)));
         command.Parameters.AddWithValue("$currency", invoice.Currency);
         command.Parameters.AddWithValue("$issued", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        command.Parameters.AddWithValue("$policy", invoice.PolicyVersion);
+        command.Parameters.AddWithValue("$rate", invoice.DailyRateCents);
+        command.Parameters.AddWithValue("$maximum", invoice.MaximumFeeCents);
         command.ExecuteNonQuery();
         return Find(invoice.LoanId)!;
     }
@@ -184,15 +216,17 @@ public sealed class InvoiceStore : IDisposable
     private const string DetailsSql = """
         SELECT i.loan_id, i.patron_id, i.due_date, i.returned_date,
                i.days_overdue, i.amount_cents, i.currency, i.issued_at,
+               i.policy_version, i.daily_rate_cents, i.max_fee_cents,
                p.request_id, p.loan_id, p.amount_cents, p.currency, p.paid_at
         FROM invoices AS i LEFT JOIN payments AS p ON p.loan_id = i.loan_id
         """;
 
     private static InvoiceDetails ReadDetails(SqliteDataReader row) => new(
         new(row.GetInt32(0), row.GetString(1), row.GetString(2), row.GetString(3),
-            row.GetInt32(4), row.GetInt64(5) / 100m, row.GetString(6)),
-        row.IsDBNull(8) ? null : new(row.GetString(8), row.GetInt32(9),
-            row.GetInt64(10) / 100m, row.GetString(11), row.GetString(12)),
+            row.GetInt32(4), row.GetInt64(5) / 100m, row.GetString(6),
+            row.GetString(8), row.GetInt32(9), row.GetInt32(10)),
+        row.IsDBNull(11) ? null : new(row.GetString(11), row.GetInt32(12),
+            row.GetInt64(13) / 100m, row.GetString(14), row.GetString(15)),
         row.GetString(7));
 
     public InvoiceDetails? Details(int loanId)
@@ -268,14 +302,29 @@ public sealed class InvoiceStore : IDisposable
         if (!Guid.TryParseExact(requestId, "D", out var key) || key == Guid.Empty)
             throw new BillingException(400, "Request ID must be a non-empty UUID.");
         requestId = key.ToString("D");
-        if (amount <= 0 || amount > 20 || amount * 100 != decimal.Truncate(amount * 100) || currency != "USD")
-            throw new BillingException(400, "Use a positive USD amount with at most two decimal places.");
+        if (amount <= 0 || amount * 100 != decimal.Truncate(amount * 100))
+            throw new BillingException(400, "Use a positive amount with at most two decimal places.");
         using var connection = Open();
         // Checks and saves within one transaction to prevent concurrent payments.
         using var transaction = connection.BeginTransaction(deferred: false);
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
+        command.Parameters.AddWithValue("$id", loanId);
+        command.CommandText = """
+            SELECT amount_cents, currency, policy_version, daily_rate_cents, max_fee_cents
+            FROM invoices WHERE loan_id=$id
+            """;
+        using var invoiceRow = command.ExecuteReader();
+        if (!invoiceRow.Read()) throw new BillingException(404, "Invoice not found.");
+        var invoiceAmountCents = invoiceRow.GetInt64(0);
+        var invoiceCurrency = invoiceRow.GetString(1);
+        var maximumFeeCents = invoiceRow.GetInt32(4);
+        invoiceRow.Close();
+        if (amount * 100 > maximumFeeCents || currency != invoiceCurrency)
+            throw new BillingException(400, "Payment must use the invoice currency and stay within its fee policy.");
+
         // Returns the original receipt when the same request is retried.
+        command.Parameters.Clear();
         command.CommandText = """
             SELECT request_id, loan_id, amount_cents, currency, paid_at
             FROM payments WHERE request_id=$request
@@ -292,12 +341,9 @@ public sealed class InvoiceStore : IDisposable
             }
         }
         command.Parameters.Clear();
-        command.Parameters.AddWithValue("$id", loanId);
-        command.CommandText = "SELECT amount_cents FROM invoices WHERE loan_id=$id";
-        var storedAmount = command.ExecuteScalar();
-        if (storedAmount is null) throw new BillingException(404, "Invoice not found.");
-        if ((long)storedAmount != (long)(amount * 100))
+        if (invoiceAmountCents != (long)(amount * 100))
             throw new BillingException(409, "Pay the exact outstanding amount. Partial payments are not supported.");
+        command.Parameters.AddWithValue("$id", loanId);
         command.CommandText = "SELECT COUNT(*) FROM payments WHERE loan_id=$id";
         if ((long)command.ExecuteScalar()! != 0)
             throw new BillingException(409, "Invoice is already paid. Refresh its status.");
