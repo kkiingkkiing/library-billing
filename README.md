@@ -83,4 +83,8 @@ Local demonstration only; payments are simulated. The host-only demo does not us
 
 ## Monthly reports
 
-The local demo API `GET /api/reports/monthly?month=2026-12` returns Toronto calendar-month invoice and payment totals, opening and closing balances, and transaction details grouped by currency. `GET /api/reports/invoices.xml` exports versioned invoice XML. These are demo endpoints, not an integration with an accounting system; discounts and refunds are not included.
+The local demo API `GET /billing-service/api/reports/monthly?month=2026-12` returns Toronto calendar-month invoice and payment totals, opening and closing balances, and transaction details grouped by currency. `GET /billing-service/api/reports/invoices.xml` exports versioned invoice XML. These are demo endpoints, not an integration with an accounting system; discounts and refunds are not included.
+
+## Report access
+
+Only administrator accounts can access the monthly reconciliation and invoice XML through `/billing-service/api/reports/`. A server operator can promote or demote an existing account from `library-server/` with `flask --app backend.app set-user-role LOGIN_ID admin` or `... set-user-role LOGIN_ID member`. New registrations remain members; role changes are available through this local CLI only. The reports are local demo features and do not connect to an accounting product.

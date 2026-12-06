@@ -37,7 +37,7 @@ def active(patron_id):
 @billing_bp.route('/billing-service/api/<path:path>', methods=['GET', 'POST'])
 def bridge(path):
     allowed = {
-        'GET': r'(members/[0-9]{6}/(invoices|unbilled)|invoices/[0-9]+(/details)?|payments/[0-9a-fA-F-]{36}|loans/[0-9]+/quote)',
+        'GET': r'(members/[0-9]{6}/(invoices|unbilled)|invoices/[0-9]+(/details)?|payments/[0-9a-fA-F-]{36}|loans/[0-9]+/quote|reports/invoices\.xml|reports/monthly)',
         'POST': r'invoices/[0-9]+(/payments)?',
     }
     if not re.fullmatch(allowed[request.method], path):
@@ -46,6 +46,11 @@ def bridge(path):
     if path.endswith('/quote'):
         # The date comes from the server's clock, never an arbitrary forwarded query.
         url += '?asOf=' + library_now().date().isoformat()
+    elif path == 'reports/monthly':
+        month = request.args.get('month', '')
+        if not re.fullmatch(r'[0-9]{4}-(0[1-9]|1[0-2])', month):
+            return jsonify(error='Use month format yyyy-MM.'), 400
+        url += '?month=' + month
     return billing_request(url, request.method, request.get_data() if request.method == 'POST' else None)
 
 
@@ -60,7 +65,8 @@ def billing_request(url, method, data=None):
                     owner = conn.execute('SELECT patron_id FROM borrow_records WHERE id=?', (payment.get('loanId'),)).fetchone()
                 if not owner or owner['patron_id'] != g.user['patron_id']:
                     return jsonify(error='Payment not available.'), 404
-            return current_app.response_class(payload, status=response.status, mimetype='application/json')
+            return current_app.response_class(payload, status=response.status,
+                                               content_type=response.headers.get('Content-Type', 'application/json'))
     except HTTPError as error:
         with error:
             result = current_app.response_class(error.read(), status=error.code,
