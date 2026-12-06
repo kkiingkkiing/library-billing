@@ -4,7 +4,7 @@ A coursework-based library application extended into an AI-assisted learning pro
 
 ## Scope and contribution
 
-The original Flask application and JSON API routes were supplied for coursework. Coursework work included functionality changes, testing, Docker configuration and GitHub Actions. The subsequent billing, authentication and operational extensions were developed with Codex assistance. This is learning-project experience, not paid development or an independently authored production financial system.
+This project started from a Flask library application supplied for a course assignment (CISC 327), and parts of that starter code remain. I redesigned the UI, rebuilt the database layer, and added the separate C# billing service, authentication and operations tooling, with Codex assistance. This is learning-project experience, not paid development or a production financial system.
 
 ## Run locally
 
@@ -79,7 +79,7 @@ This run found that the documented sample page returned 404 because the demo-dat
 
 ## Limits
 
-Local demonstration only; payments are simulated. The host-only demo does not use the separate reader. Internet deployment requires further authentication and deployment review, TLS and secure cookies. Historical local load tests do not establish production capacity. The coursework foundation and original API routes are not claimed as independently authored work. Permission to redistribute the course-provided foundation publicly has been confirmed. This repository does not grant a broader software license.
+Local demonstration only; payments are simulated. The host-only demo does not use the separate reader. Internet deployment requires further authentication and deployment review, TLS and secure cookies. Historical local load tests do not establish production capacity. The remaining course-supplied starter code is not claimed as my own work. Permission to redistribute that starter code publicly has not yet been confirmed. No software license is granted here.
 
 ## Monthly reports
 
