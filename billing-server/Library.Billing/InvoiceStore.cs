@@ -159,6 +159,18 @@ public sealed class InvoiceStore : IDisposable
         return result;
     }
 
+    // Stable export order makes repeated exports easy to compare and de-duplicate.
+    public IReadOnlyList<InvoiceDetails> ListAll()
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = DetailsSql + " ORDER BY i.loan_id";
+        using var rows = command.ExecuteReader();
+        var result = new List<InvoiceDetails>();
+        while (rows.Read()) result.Add(ReadDetails(rows));
+        return result;
+    }
+
     // DB의 납부 기록을 코드에서 사용할 자료형으로 변환합니다.
     private static Payment ReadPayment(SqliteDataReader row) =>
         new(row.GetString(0), row.GetInt32(1), row.GetInt64(2) / 100m, row.GetString(3), row.GetString(4));
