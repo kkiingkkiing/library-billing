@@ -131,7 +131,7 @@ try
         && (string?)exportedInvoice.Element("payment")?.Attribute("requestId") == paid.RequestId,
         "XML export includes stable identifiers, amounts, currency, return date and payment");
     var escaped = XDocument.Parse(InvoiceXml.Export(
-        [new InvoiceDetails(invoice with { PatronId = "A&B<" }, null)], exportTime));
+        [new InvoiceDetails(invoice with { PatronId = "A&B<" }, null, "2026-11-23T17:00:00Z")], exportTime));
     Check((string?)escaped.Root!.Element("invoice")!.Element("patronId") == "A&B<",
         "XML export safely escapes user-controlled text");
     using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path}"))
