@@ -17,6 +17,57 @@ var instant = DateTimeOffset.Parse("2026-11-23T00:30:00Z");
 Check(LateFeeCalculator.TorontoDate(instant) == due, "UTC next day is still Toronto due day");
 Check(LateFeeCalculator.TorontoDate(DateTimeOffset.Parse("2026-03-08T07:30:00Z"))
     == new DateOnly(2026, 3, 8), "DST date");
+// A versionless database from the previous release keeps its invoice and payment rows.
+var legacyPath = Path.Combine(Path.GetTempPath(), $"billing-legacy-{Guid.NewGuid()}.db");
+try
+{
+    var legacyInvoice = new Invoice(900, "987654", "2026-11-20", "2026-11-23", 3, 1.50m, "USD");
+    var legacyPayment = new Payment(Guid.NewGuid().ToString("D"), legacyInvoice.LoanId,
+        legacyInvoice.Amount, legacyInvoice.Currency, "2026-11-23T17:00:00Z");
+    using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={legacyPath}"))
+    {
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            CREATE TABLE invoices (
+              loan_id INTEGER PRIMARY KEY, patron_id TEXT NOT NULL,
+              due_date TEXT NOT NULL, returned_date TEXT NOT NULL,
+              days_overdue INTEGER NOT NULL, amount_cents INTEGER NOT NULL,
+              currency TEXT NOT NULL, issued_at TEXT NOT NULL DEFAULT '');
+            CREATE INDEX ix_invoices_patron_loan ON invoices(patron_id, loan_id DESC);
+            CREATE TABLE payments (
+              request_id TEXT PRIMARY KEY, loan_id INTEGER NOT NULL UNIQUE,
+              amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+              currency TEXT NOT NULL, paid_at TEXT NOT NULL,
+              FOREIGN KEY(loan_id) REFERENCES invoices(loan_id));
+            INSERT INTO invoices (loan_id,patron_id,due_date,returned_date,days_overdue,amount_cents,currency,issued_at)
+              VALUES (900,'987654','2026-11-20','2026-11-23',3,150,'USD','2026-11-23T17:00:00Z');
+            INSERT INTO payments (request_id,loan_id,amount_cents,currency,paid_at)
+              VALUES ($request,900,150,'USD','2026-11-23T17:00:00Z');
+            """;
+        command.Parameters.AddWithValue("$request", legacyPayment.RequestId);
+        command.ExecuteNonQuery();
+        command.CommandText = "PRAGMA user_version";
+        Check((long)command.ExecuteScalar()! == 0, "legacy database starts without a schema version");
+    }
+    using (var store = new InvoiceStore(legacyPath))
+    {
+        Check(store.Find(legacyInvoice.LoanId) == legacyInvoice, "legacy invoice survives schema upgrade");
+        Check(store.FindPayment(legacyPayment.RequestId) == legacyPayment, "legacy payment survives schema upgrade");
+    }
+    using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={legacyPath}"))
+    {
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "PRAGMA user_version";
+        Check((long)command.ExecuteScalar()! == 1, "legacy database is marked as schema version one");
+    }
+}
+finally
+{
+    Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+    File.Delete(legacyPath);
+}
 // Uses a temporary database instead of production data.
 var path = Path.Combine(Path.GetTempPath(), $"billing-check-{Guid.NewGuid()}.db");
 try
