@@ -103,7 +103,7 @@ def authorize():
     if not g.user:
         return
     admin = g.user['role'] == 'admin'
-    if path.startswith('/billing-service/api/reports/') and not admin:
+    if path.startswith(('/billing-service/api/reports/', '/billing-service/api/audit/')) and not admin:
         return deny('Administrator access required.')
     # Authorize resource ownership before passing requests to C#.
     patron_match = re.search(r'/(?:members|loans)/(\d{6})(?:/|$)', path)

@@ -341,6 +341,9 @@ def test_wal_busy_payment_recovery(app, billing_url, tmp_path):
             assert writer.execute('SELECT COUNT(*) FROM payments').fetchone()[0] == 0
         finally:
             writer.rollback()
+    # The read made while the database was locked is still recorded once the lock clears.
+    assert any(e['action'] == 'read /api/invoices/{loanId:int}/details' and e['status'] == 200
+               for e in call('/api/audit/loans/1')[1])
     first = call('/api/invoices/1/payments', 'POST', body)
     retry = call('/api/invoices/1/payments', 'POST', body)
     assert first[0] == retry[0] == 200 and first[1] == retry[1]
@@ -367,3 +370,28 @@ def test_fee_uses_toronto_date_at_midnight(billing_url, app):
     # 00:30 in Toronto the next day is one day overdue.
     after = quote_for_return('2026-11-21T05:30:00+00:00')
     assert (after['assessedDate'], after['daysOverdue'], after['amount']) == ('2026-11-21', 1, 0.5)
+
+
+def test_audit_trail_records_actor_for_writes_and_reads(billing_url, app):
+    def call(path, method='GET', body=None, actor='user:42:admin'):
+        request = Request(billing_url + path, method=method,
+                          data=json.dumps(body).encode() if body is not None else None,
+                          headers={'Content-Type': 'application/json', 'X-Actor': actor,
+                                   'X-Service-Token': app.config['BILLING_SERVICE_TOKEN']})
+        with urlopen(request, timeout=10) as response:
+            return json.load(response)
+
+    call('/api/invoices/1', 'POST', actor='user:7:member')
+    assert call('/api/invoices/1/details')['issuedBy'] == 'user:7:member'
+    request_id = str(uuid.uuid4())
+    call('/api/invoices/1/payments', 'POST', dict(requestId=request_id, amount=1.5, currency='USD'), actor='user:7:member')
+    call('/api/invoices/1', actor='not a valid actor')
+    events = call('/api/audit/loans/1')
+    summary = [(e['actor'], e['action']) for e in events]
+    assert summary == [('user:7:member', 'invoice.issued'),
+                       ('user:42:admin', 'read /api/invoices/{loanId:int}/details'),
+                       ('user:7:member', 'payment.recorded'),
+                       ('service:unidentified', 'read /api/invoices/{loanId:int}')]
+    assert events[2]['requestId'] == request_id and events[1]['status'] == 200
+    # Reading the audit trail is itself recorded.
+    assert call('/api/audit/loans/1')[-1]['action'] == 'read /api/audit/loans/{loanId:int}'

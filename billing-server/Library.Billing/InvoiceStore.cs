@@ -28,7 +28,7 @@ public record Invoice(int LoanId, string PatronId, string DueDate, string Return
 }
 
 public record Payment(string RequestId, int LoanId, decimal Amount, string Currency, string PaidAt);
-public record InvoiceDetails(Invoice Invoice, Payment? Payment, string IssuedAt)
+public record InvoiceDetails(Invoice Invoice, Payment? Payment, string IssuedAt, string IssuedBy = "legacy")
 {
     public decimal Balance => Payment is null ? Invoice.Amount : 0m;
     public string Status => Invoice.Amount == 0 ? "no_payment_required" : Payment is null ? "unpaid" : "paid";
@@ -42,7 +42,7 @@ public sealed class BillingException(int statusCode, string message, int? retryA
 
 public sealed class InvoiceStore : IDisposable
 {
-    private const int CurrentSchemaVersion = 2;
+    private const int CurrentSchemaVersion = 3;
     private readonly string connectionString;
     private readonly BillingWorkLimiter writes = new(1, 256, TimeSpan.FromSeconds(2));
     public string SqliteVersion { get; }
@@ -146,6 +146,14 @@ public sealed class InvoiceStore : IDisposable
             command.ExecuteNonQuery();
             return;
         }
+        if (version == 3)
+        {
+            // Invoices issued before v3 have no recorded issuer.
+            command.CommandText = "ALTER TABLE invoices ADD COLUMN issued_by TEXT NOT NULL DEFAULT 'legacy';"
+                + AuditTrail.Schema;
+            command.ExecuteNonQuery();
+            return;
+        }
         throw new InvalidOperationException($"No migration is defined for schema version {version}.");
     }
 
@@ -183,18 +191,21 @@ public sealed class InvoiceStore : IDisposable
     }
 
     // Saves an invoice without replacing an existing one when duplicate requests arrive.
-    public Invoice CreateOrGet(Invoice invoice)
+    public Invoice CreateOrGet(Invoice invoice, string actor = AuditTrail.System)
     {
         if (invoice.Amount < 0 || invoice.Amount > invoice.MaximumFee || invoice.Amount * 100 != decimal.Truncate(invoice.Amount * 100)
             || invoice.DailyRateCents < 0 || invoice.MaximumFeeCents < 0 || string.IsNullOrWhiteSpace(invoice.PolicyVersion)
             || string.IsNullOrWhiteSpace(invoice.Currency))
             throw new BillingException(400, "Invalid invoice amount.");
         using var connection = Open();
+        // The invoice and its audit event commit together or not at all.
+        using var transaction = connection.BeginTransaction(deferred: false);
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = """
             INSERT INTO invoices (loan_id,patron_id,due_date,returned_date,days_overdue,amount_cents,currency,issued_at,
-                                  policy_version,daily_rate_cents,max_fee_cents)
-            VALUES ($id,$patron,$due,$returned,$days,$cents,$currency,$issued,$policy,$rate,$maximum)
+                                  policy_version,daily_rate_cents,max_fee_cents,issued_by)
+            VALUES ($id,$patron,$due,$returned,$days,$cents,$currency,$issued,$policy,$rate,$maximum,$actor)
             ON CONFLICT(loan_id) DO NOTHING;
             """;
         command.Parameters.AddWithValue("$id", invoice.LoanId);
@@ -208,7 +219,11 @@ public sealed class InvoiceStore : IDisposable
         command.Parameters.AddWithValue("$policy", invoice.PolicyVersion);
         command.Parameters.AddWithValue("$rate", invoice.DailyRateCents);
         command.Parameters.AddWithValue("$maximum", invoice.MaximumFeeCents);
-        command.ExecuteNonQuery();
+        command.Parameters.AddWithValue("$actor", actor);
+        if (command.ExecuteNonQuery() == 1)
+            AuditTrail.Append(connection, transaction, actor, "invoice.issued", invoice.LoanId, null, null,
+                $"amount_cents={checked((long)(invoice.Amount * 100m))} currency={invoice.Currency} policy={invoice.PolicyVersion}");
+        transaction.Commit();
         return Find(invoice.LoanId)!;
     }
 
@@ -217,7 +232,7 @@ public sealed class InvoiceStore : IDisposable
         SELECT i.loan_id, i.patron_id, i.due_date, i.returned_date,
                i.days_overdue, i.amount_cents, i.currency, i.issued_at,
                i.policy_version, i.daily_rate_cents, i.max_fee_cents,
-               p.request_id, p.loan_id, p.amount_cents, p.currency, p.paid_at
+               p.request_id, p.loan_id, p.amount_cents, p.currency, p.paid_at, i.issued_by
         FROM invoices AS i LEFT JOIN payments AS p ON p.loan_id = i.loan_id
         """;
 
@@ -227,7 +242,7 @@ public sealed class InvoiceStore : IDisposable
             row.GetString(8), row.GetInt32(9), row.GetInt32(10)),
         row.IsDBNull(11) ? null : new(row.GetString(11), row.GetInt32(12),
             row.GetInt64(13) / 100m, row.GetString(14), row.GetString(15)),
-        row.GetString(7));
+        row.GetString(7), row.GetString(16));
 
     public InvoiceDetails? Details(int loanId)
     {
@@ -284,20 +299,50 @@ public sealed class InvoiceStore : IDisposable
 
     // Queues in-process writes asynchronously, then keeps each write brief.
     public async Task<Payment> PayAsync(int loanId, string? requestId, decimal amount,
-        string? currency, CancellationToken cancellation)
+        string? currency, CancellationToken cancellation, string actor = AuditTrail.System)
     {
         using var lease = await writes.EnterAsync(cancellation);
-        return Pay(loanId, requestId, amount, currency);
+        return Pay(loanId, requestId, amount, currency, actor);
     }
 
-    public async Task<Invoice> CreateOrGetAsync(Invoice invoice, CancellationToken cancellation)
+    public async Task<Invoice> CreateOrGetAsync(Invoice invoice, CancellationToken cancellation,
+        string actor = AuditTrail.System)
     {
         using var lease = await writes.EnterAsync(cancellation);
-        return CreateOrGet(invoice);
+        return CreateOrGet(invoice, actor);
+    }
+
+    // Records who read billing records, several reads per transaction.
+    public void RecordAccess(IReadOnlyList<AccessEntry> entries)
+    {
+        using var connection = Open();
+        using var transaction = connection.BeginTransaction(deferred: false);
+        foreach (var e in entries)
+            AuditTrail.Append(connection, transaction, e.Actor, e.Action, e.LoanId, e.RequestId, e.Status, e.Detail, e.OccurredAt);
+        transaction.Commit();
+    }
+
+    public IReadOnlyList<AuditEvent> AuditFor(int loanId)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT event_id, occurred_at, actor, action, loan_id, request_id, status, detail
+            FROM audit_events WHERE loan_id=$id ORDER BY event_id
+            """;
+        command.Parameters.AddWithValue("$id", loanId);
+        using var rows = command.ExecuteReader();
+        var result = new List<AuditEvent>();
+        while (rows.Read())
+            result.Add(new(rows.GetInt64(0), rows.GetString(1), rows.GetString(2), rows.GetString(3),
+                rows.IsDBNull(4) ? null : rows.GetInt32(4), rows.IsDBNull(5) ? null : rows.GetString(5),
+                rows.IsDBNull(6) ? null : rows.GetInt32(6), rows.IsDBNull(7) ? null : rows.GetString(7)));
+        return result;
     }
 
     // Validates the request and idempotency key, then records a simulated payment.
-    public Payment Pay(int loanId, string? requestId, decimal amount, string? currency)
+    public Payment Pay(int loanId, string? requestId, decimal amount, string? currency,
+        string actor = AuditTrail.System)
     {
         if (!Guid.TryParseExact(requestId, "D", out var key) || key == Guid.Empty)
             throw new BillingException(400, "Request ID must be a non-empty UUID.");
@@ -355,7 +400,9 @@ public sealed class InvoiceStore : IDisposable
         command.Parameters.AddWithValue("$currency", currency);
         command.Parameters.AddWithValue("$at", payment.PaidAt);
         command.ExecuteNonQuery();
-        // Commits the payment; any earlier failure rolls back the change.
+        AuditTrail.Append(connection, transaction, actor, "payment.recorded", loanId, requestId, null,
+            $"amount_cents={(long)(amount * 100)} currency={currency}");
+        // Commits the payment and its audit event; any earlier failure rolls back both.
         transaction.Commit();
         return payment;
     }

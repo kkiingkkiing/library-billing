@@ -58,13 +58,15 @@ try
         var migratedInvoice = store.Find(legacyInvoice.LoanId)!;
         Check(migratedInvoice.Policy == "toronto-calendar-usd-v1" && migratedInvoice.DailyRate == 0.50m
             && migratedInvoice.MaximumFee == 20m, "legacy invoice receives the v1 fee policy");
+        Check(store.Details(legacyInvoice.LoanId)!.IssuedBy == "legacy" && store.AuditFor(legacyInvoice.LoanId).Count == 0,
+            "legacy invoice is marked as having no recorded issuer");
     }
     using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={legacyPath}"))
     {
         connection.Open();
         using var command = connection.CreateCommand();
         command.CommandText = "PRAGMA user_version";
-        Check((long)command.ExecuteScalar()! == 2, "legacy database migrates from version one to two");
+        Check((long)command.ExecuteScalar()! == 3, "legacy database migrates through every schema version");
     }
 }
 finally
@@ -81,8 +83,11 @@ try
     Console.WriteLine($"SQLite native version {store.SqliteVersion}");
     var invoice = new Invoice(1, "123456", "2026-11-20", "2026-11-23", 3, 1.50m, "USD");
     // Confirms concurrent invoice requests leave only one invoice.
-    Parallel.For(0, 12, _ => store.CreateOrGet(invoice));
+    Parallel.For(0, 12, _ => store.CreateOrGet(invoice, "user:7:admin"));
     Check(store.Find(1) == invoice, "concurrent duplicate requests preserve one invoice");
+    Check(store.Details(1)!.IssuedBy == "user:7:admin"
+        && store.AuditFor(1) is [{ Action: "invoice.issued", Actor: "user:7:admin" }],
+        "issuer is stored and duplicate issue requests add one audit event");
     Check(store.CreateOrGet(invoice with { Amount = 10m }) == invoice, "finalized amount stays fixed");
     Check(new InvoiceStore(path).Find(1) == invoice, "invoice survives store restart");
     var changedPolicy = FeePolicy.Current with
@@ -115,6 +120,8 @@ try
     Parallel.For(0, 12, _ => store.Pay(1, request, 1.5m, "USD"));
     var paid = store.FindPayment(request)!;
     Check(paid.Amount == 1.5m && store.Details(1)!.Balance == 0m, "same-key concurrent payment applied once");
+    Check(store.AuditFor(1).Count(e => e.Action == "payment.recorded" && e.RequestId == paid.RequestId) == 1,
+        "payment retries add one audit event");
     Check(new InvoiceStore(path).Pay(1, request.ToUpperInvariant(), 1.5m, "USD") == paid, "restart and response-loss retry returns original receipt");
     Reject(() => store.Pay(1, request, 2m, "USD"), 409, "same key different amount rejected");
     Reject(() => store.Pay(2, request, 1.5m, "USD"), 409, "same key different loan rejected");
@@ -142,6 +149,7 @@ try
         try { store.Pay(4, failedRequest, 1.5m, "USD"); throw new Exception("Expected injected failure"); }
         catch (Microsoft.Data.Sqlite.SqliteException) { }
         Check(store.FindPayment(failedRequest) is null && store.Details(4)!.Balance == 1.5m, "failed insert rolls back with unchanged balance");
+        Check(!store.AuditFor(4).Any(e => e.Action == "payment.recorded"), "failed payment leaves no audit event");
         command.CommandText = "DROP TRIGGER fail_payment"; command.ExecuteNonQuery();
         Check(store.Pay(4, failedRequest, 1.5m, "USD").Amount == 1.5m, "retry after rollback succeeds");
     }
@@ -200,6 +208,24 @@ try
         [new InvoiceDetails(invoice with { PatronId = "A&B<" }, null, "2026-11-23T17:00:00Z")], exportTime));
     Check((string?)escaped.Root!.Element("invoice")!.Element("patronId") == "A&B<",
         "XML export safely escapes user-controlled text");
+    store.RecordAccess([new(AuditTrail.Now(), "user:7:admin", "read /api/invoices/{loanId:int}", 1, "req-1", 200, "/api/invoices/1")]);
+    Check(store.AuditFor(1)[^1] is { Action: "read /api/invoices/{loanId:int}", Status: 200, RequestId: "req-1" },
+        "reads are recorded with caller and status");
+    using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path}"))
+    {
+        connection.Open();
+        using var command = connection.CreateCommand();
+        foreach (var tamper in new[] { "UPDATE audit_events SET actor='someone-else'", "DELETE FROM audit_events" })
+        {
+            command.CommandText = tamper;
+            try { command.ExecuteNonQuery(); throw new Exception("Expected append-only audit rejection"); }
+            catch (Microsoft.Data.Sqlite.SqliteException error) when (error.Message.Contains("append-only")) { }
+        }
+        Check(store.AuditFor(1).Count >= 3, "audit events cannot be edited or deleted");
+    }
+    Check(AuditTrail.NormalizeActor("user:7:admin") == "user:7:admin"
+        && AuditTrail.NormalizeActor("user:7:root") == AuditTrail.Unidentified
+        && AuditTrail.NormalizeActor(null) == AuditTrail.Unidentified, "only well-formed actor names are recorded");
     using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path}"))
     {
         connection.Open();

@@ -56,6 +56,6 @@ public sealed class InvoiceDesk(IHttpClientFactory clients, InvoiceStore store)
     }
 
     // Returns an existing invoice or calculates and saves a new one.
-    public async Task<Invoice> Issue(int id, CancellationToken ct) =>
-        store.Find(id) ?? await store.CreateOrGetAsync(await Calculate(id, ct), ct);
+    public async Task<Invoice> Issue(int id, string actor, CancellationToken ct) =>
+        store.Find(id) ?? await store.CreateOrGetAsync(await Calculate(id, ct), ct, actor);
 }

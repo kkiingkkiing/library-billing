@@ -38,6 +38,8 @@ if (!OperatingSystem.IsWindows())
 builder.Services.AddDataProtection().PersistKeysToFileSystem(new DirectoryInfo(keysPath))
     .SetApplicationName("ProjectLib.Billing");
 builder.Services.AddSingleton(new InvoiceStore(databasePath));
+builder.Services.AddSingleton<AccessLog>();
+builder.Services.AddHostedService(services => services.GetRequiredService<AccessLog>());
 builder.Services.AddSingleton(_ => new BillingWorkLimiter(128, 2048, TimeSpan.FromSeconds(2)));
 builder.Services.AddHttpClient("library", client =>
 {
@@ -107,6 +109,31 @@ app.Use(async (context, next) =>
             await context.Response.WriteAsJsonAsync(new { error = "Use the library website to access billing." });
             return;
         }
+    }
+    await next(context);
+});
+// Logs every read of invoice, payment, report and audit data with the caller and outcome.
+// Events are buffered so an external database lock does not block reads; a full buffer refuses the read.
+app.Use(async (context, next) =>
+{
+    if (HttpMethods.IsGet(context.Request.Method) && context.Request.Path.StartsWithSegments("/api")
+        && context.GetEndpoint() is RouteEndpoint { RoutePattern.RawText: { } route }
+        && Regex.IsMatch(route, "^/api/(invoices|members/\\{patronId\\}/invoices|payments|reports|audit)(/|$)"))
+    {
+        var loanId = context.Request.RouteValues.TryGetValue("loanId", out var value)
+            && int.TryParse(value?.ToString(), out var parsed) ? parsed : (int?)null;
+        context.Response.OnStarting(() =>
+        {
+            var recorded = context.RequestServices.GetRequiredService<AccessLog>().TryRecord(new(
+                AuditTrail.Now(), Actor(context), "read " + route, loanId, context.TraceIdentifier,
+                context.Response.StatusCode, context.Request.Path.Value));
+            if (!recorded)
+            {
+                app.Logger.LogError("access_log_full request_id={RequestId} route={Route}", context.TraceIdentifier, route);
+                context.Abort();
+            }
+            return Task.CompletedTask;
+        });
     }
     await next(context);
 });
@@ -202,8 +229,13 @@ app.MapGet("/api/reports/monthly", (string? month, InvoiceStore store) =>
     return Results.Ok(MonthlyReportCalculator.Create(store.ListAll(), periodStart, nextMonth));
 });
 app.MapPost("/api/invoices/{loanId:int}/payments", async (int loanId, PaymentRequest payment,
-    InvoiceStore store, CancellationToken cancellation) =>
-    Results.Ok(await store.PayAsync(loanId, payment.RequestId, payment.Amount, payment.Currency, cancellation)));
+    InvoiceStore store, HttpContext context, CancellationToken cancellation) =>
+    Results.Ok(await store.PayAsync(loanId, payment.RequestId, payment.Amount, payment.Currency,
+        cancellation, Actor(context))));
+app.MapGet("/api/audit/loans/{loanId:int}", async (int loanId, InvoiceStore store, AccessLog accessLog,
+    CancellationToken ct) => await accessLog.FlushAsync(TimeSpan.FromSeconds(2), ct)
+        ? Results.Ok(store.AuditFor(loanId))
+        : Results.Json(new { error = "Audit log is catching up. Retry shortly." }, statusCode: 503));
 app.MapGet("/api/payments/{requestId:guid}", (Guid requestId, InvoiceStore store) =>
     store.FindPayment(requestId.ToString("D")) is { } payment ? Results.Ok(payment) : Results.NotFound());
 
@@ -227,9 +259,12 @@ app.MapGet("/api/members/{patronId}/unbilled", async (string patronId, InvoiceSt
     catch (NotSupportedException) { return Results.Problem("Invalid loan response format.", statusCode: 502); }
 });
 
-app.MapPost("/api/invoices/{loanId:int}", async (int loanId, InvoiceDesk desk, CancellationToken ct) =>
-    Results.Ok(await desk.Issue(loanId, ct)));
+app.MapPost("/api/invoices/{loanId:int}", async (int loanId, InvoiceDesk desk, HttpContext context,
+    CancellationToken ct) => Results.Ok(await desk.Issue(loanId, Actor(context), ct)));
 app.Run();
+
+// Only callers holding the service token reach /api, so the library server's actor header is trusted.
+static string Actor(HttpContext context) => AuditTrail.NormalizeActor(context.Request.Headers["X-Actor"].ToString());
 
 static bool ValidPatron(string? value) => value is { Length: 6 } && value.All(c => c is >= '0' and <= '9');
 
