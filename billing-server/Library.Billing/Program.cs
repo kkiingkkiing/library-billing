@@ -5,6 +5,7 @@ using Library.Billing;
 using Microsoft.Data.Sqlite;
 using System.Diagnostics;
 using System.Text.RegularExpressions;
+using System.Globalization;
 using Microsoft.AspNetCore.DataProtection;
 
 // A probe subprocess must not initialize or mutate the application's database.
@@ -192,6 +193,14 @@ app.MapGet("/api/members/{patronId}/invoices", (string patronId, InvoiceStore st
     ValidPatron(patronId) ? Results.Ok(store.List(patronId)) : Results.BadRequest(new { error = "Use a 6-digit member ID." }));
 app.MapGet("/api/reports/invoices.xml", (InvoiceStore store) =>
     Results.Content(InvoiceXml.Export(store.ListAll()), "application/xml", System.Text.Encoding.UTF8));
+app.MapGet("/api/reports/monthly", (string? month, InvoiceStore store) =>
+{
+    if (!DateOnly.TryParseExact(month, "yyyy-MM", CultureInfo.InvariantCulture,
+            DateTimeStyles.None, out var periodStart))
+        return Results.BadRequest(new { error = "Use month format yyyy-MM." });
+    var nextMonth = periodStart.AddMonths(1);
+    return Results.Ok(MonthlyReportCalculator.Create(store.ListAll(), periodStart, nextMonth));
+});
 app.MapPost("/api/invoices/{loanId:int}/payments", async (int loanId, PaymentRequest payment,
     InvoiceStore store, CancellationToken cancellation) =>
     Results.Ok(await store.PayAsync(loanId, payment.RequestId, payment.Amount, payment.Currency, cancellation)));
