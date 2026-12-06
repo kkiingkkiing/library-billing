@@ -52,3 +52,8 @@ def test_limit_and_transaction_rollback(app, client):
         client.post('/api/loans', json={'patron_id':'222222','book_id':1})
     assert client.get('/api/loans/222222').json['loans'] == []
     assert client.get('/api/books/1').json['book']['available_copies'] == 3
+
+
+def test_obsolete_coursework_api_routes_are_removed(client):
+    assert client.get('/api/late_fee/654321/1').status_code == 404
+    assert client.get('/api/search?q=book').status_code == 404
