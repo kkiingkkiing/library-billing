@@ -1,5 +1,6 @@
 // 청구 서비스의 계산, 중복 방지, 저장 안정성을 검사하는 실행 프로그램입니다.
 using Library.Billing;
+using System.Xml.Linq;
 
 var due = new DateOnly(2026, 11, 22);
 void Check(bool condition, string name)
@@ -114,6 +115,25 @@ try
     Check(listing[0].Payment is null && listing[0].Balance == 1.5m && listing[0].Status == "unpaid"
         && listing[^1].Payment == paid && listing[^1].Status == "paid"
         && listing[2].Status == "no_payment_required", "left join preserves unpaid, paid and zero-fee rows");
+    var exportTime = DateTimeOffset.Parse("2026-12-01T12:00:00-05:00");
+    var export = XDocument.Parse(InvoiceXml.Export(store.ListAll(), exportTime));
+    var exportRoot = export.Root!;
+    var exportedInvoice = exportRoot.Elements("invoice")
+        .Single(x => (int)x.Element("loanId")! == 1);
+    Check((string?)exportRoot.Attribute("schemaVersion") == "1.0"
+        && exportRoot.Elements("invoice").Count() == 7, "XML export has a versioned complete invoice list");
+    Check((string?)exportRoot.Attribute("generatedAtUtc") == "2026-12-01T17:00:00.0000000+00:00"
+        && (string?)exportedInvoice.Attribute("invoiceId") == "INV-00000001"
+        && (string?)exportedInvoice.Element("returnedDate") == "2026-11-23"
+        && (string?)exportedInvoice.Element("amount")?.Attribute("currency") == "USD"
+        && (string?)exportedInvoice.Element("amount") == "1.50"
+        && (string?)exportedInvoice.Element("status") == "paid"
+        && (string?)exportedInvoice.Element("payment")?.Attribute("requestId") == paid.RequestId,
+        "XML export includes stable identifiers, amounts, currency, return date and payment");
+    var escaped = XDocument.Parse(InvoiceXml.Export(
+        [new InvoiceDetails(invoice with { PatronId = "A&B<" }, null)], exportTime));
+    Check((string?)escaped.Root!.Element("invoice")!.Element("patronId") == "A&B<",
+        "XML export safely escapes user-controlled text");
     using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path}"))
     {
         connection.Open();
