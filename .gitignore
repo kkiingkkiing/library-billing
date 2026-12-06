@@ -1,16 +1,31 @@
-.env
-.venv/
-.tools/
+# Python
 __pycache__/
-.pytest_cache/
 *.pyc
-*.db
-*.db-*
+.venv/
+.pytest_cache/
+
+# .NET build output
 **/bin/
 **/obj/
-.billing-service-token
-var/
-tmp/
-output/
 
+# Local tools and environments
+.tools/
+.env
+.billing-service-token
+
+# Databases and runtime data
+*.db
+*.db-*
+library-server/backend/data/*
+!library-server/backend/data/.gitkeep
+billing-server/Library.Billing/data/*
+!billing-server/Library.Billing/data/.gitkeep
+
+# Local working folders
+/var/
+/output/
+/tmp/
+/archive/
+
+# macOS
 .DS_Store
