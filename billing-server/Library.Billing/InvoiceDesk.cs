@@ -48,8 +48,11 @@ public sealed class InvoiceDesk(IHttpClientFactory clients, InvoiceStore store)
         if (loan.ReturnedDate is null) throw new BillingException(409, "Return the book before finalizing its fee.");
         if (!DateOnly.TryParseExact(loan.ReturnedDate, "yyyy-MM-dd", out var returned))
             throw new BillingException(502, "Invalid return date.");
-        var fee = LateFeeCalculator.Calculate(due, returned);
-        return new(loanId, loan.PatronId!, loan.DueDate!, loan.ReturnedDate, fee.DaysOverdue, fee.Amount, fee.Currency);
+        var policy = FeePolicy.Current;
+        var fee = LateFeeCalculator.Calculate(due, returned, policy);
+        return new(loanId, loan.PatronId!, loan.DueDate!, loan.ReturnedDate,
+            fee.DaysOverdue, fee.Amount, fee.Currency, policy.Version,
+            policy.DailyRateCents, policy.MaximumFeeCents);
     }
 
     // Returns an existing invoice or calculates and saves a new one.

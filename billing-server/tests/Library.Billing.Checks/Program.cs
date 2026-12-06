@@ -1,5 +1,6 @@
 // Checks the billing service's calculations, duplicate prevention, and storage reliability.
 using Library.Billing;
+using System.Text.Json;
 using System.Xml.Linq;
 
 var due = new DateOnly(2026, 11, 22);
@@ -54,13 +55,16 @@ try
     {
         Check(store.Find(legacyInvoice.LoanId) == legacyInvoice, "legacy invoice survives schema upgrade");
         Check(store.FindPayment(legacyPayment.RequestId) == legacyPayment, "legacy payment survives schema upgrade");
+        var migratedInvoice = store.Find(legacyInvoice.LoanId)!;
+        Check(migratedInvoice.Policy == "toronto-calendar-usd-v1" && migratedInvoice.DailyRate == 0.50m
+            && migratedInvoice.MaximumFee == 20m, "legacy invoice receives the v1 fee policy");
     }
     using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={legacyPath}"))
     {
         connection.Open();
         using var command = connection.CreateCommand();
         command.CommandText = "PRAGMA user_version";
-        Check((long)command.ExecuteScalar()! == 1, "legacy database is marked as schema version one");
+        Check((long)command.ExecuteScalar()! == 2, "legacy database migrates from version one to two");
     }
 }
 finally
@@ -81,6 +85,17 @@ try
     Check(store.Find(1) == invoice, "concurrent duplicate requests preserve one invoice");
     Check(store.CreateOrGet(invoice with { Amount = 10m }) == invoice, "finalized amount stays fixed");
     Check(new InvoiceStore(path).Find(1) == invoice, "invoice survives store restart");
+    var changedPolicy = FeePolicy.Current with
+    { Version = "toronto-calendar-usd-v2", DailyRateCents = 75, MaximumFeeCents = 3000 };
+    Check(LateFeeCalculator.Calculate(due, due.AddDays(100), changedPolicy).Amount == 30m
+        && store.Find(1) is { Policy: "toronto-calendar-usd-v1", DailyRate: 0.50m, MaximumFee: 20m },
+        "issued invoice retains its v1 policy after a newer policy is used");
+    using (var invoiceJson = JsonDocument.Parse(JsonSerializer.Serialize(
+        store.Find(1), new JsonSerializerOptions(JsonSerializerDefaults.Web))))
+        Check(invoiceJson.RootElement.TryGetProperty("dailyRate", out _)
+            && invoiceJson.RootElement.TryGetProperty("maximumFee", out _)
+            && invoiceJson.RootElement.TryGetProperty("policy", out _),
+            "invoice JSON keeps the existing fee-policy field names");
     void Reject(Action action, int status, string name)
     {
         try { action(); throw new Exception($"Expected rejection: {name}"); }

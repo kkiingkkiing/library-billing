@@ -5,11 +5,13 @@ public record FeeQuote(int DaysOverdue, decimal Amount, string Currency);
 
 public static class LateFeeCalculator
 {
-    // Calculates a fee of USD 0.50 per day, capped at USD 20.
-    public static FeeQuote Calculate(DateOnly dueDate, DateOnly assessedDate)
+    // Calculates a fee using the policy selected for the invoice.
+    public static FeeQuote Calculate(DateOnly dueDate, DateOnly assessedDate, FeePolicy? policy = null)
     {
+        policy ??= FeePolicy.Current;
         var days = Math.Max(0, assessedDate.DayNumber - dueDate.DayNumber);
-        return new(days, Math.Min(days * 0.50m, 20.00m), "USD");
+        var amount = Math.Min(days * policy.DailyRateCents, policy.MaximumFeeCents) / 100m;
+        return new(days, amount, policy.Currency);
     }
 
     // Converts an instant to a Toronto calendar date.
