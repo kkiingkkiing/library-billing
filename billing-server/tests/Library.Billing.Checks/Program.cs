@@ -1,5 +1,6 @@
-// 청구 서비스의 계산, 중복 방지, 저장 안정성을 검사하는 실행 프로그램입니다.
+// Checks the billing service's calculations, duplicate prevention, and storage reliability.
 using Library.Billing;
+using System.Text.Json;
 using System.Xml.Linq;
 
 var due = new DateOnly(2026, 11, 22);
@@ -8,7 +9,7 @@ void Check(bool condition, string name)
     if (!condition) throw new Exception(name);
     Console.WriteLine($"PASS {name}");
 }
-// 연체료 규칙과 Toronto 날짜 변환을 검사합니다.
+// Checks late-fee rules and Toronto date conversion.
 Check(LateFeeCalculator.Calculate(due, due).Amount == 0m, "due day is free");
 Check(LateFeeCalculator.Calculate(due, due.AddDays(-1)).Amount == 0m, "early return is free");
 Check(LateFeeCalculator.Calculate(due, due.AddDays(3)).Amount == 1.50m, "three calendar days");
@@ -17,7 +18,61 @@ var instant = DateTimeOffset.Parse("2026-11-23T00:30:00Z");
 Check(LateFeeCalculator.TorontoDate(instant) == due, "UTC next day is still Toronto due day");
 Check(LateFeeCalculator.TorontoDate(DateTimeOffset.Parse("2026-03-08T07:30:00Z"))
     == new DateOnly(2026, 3, 8), "DST date");
-// 운영 데이터 대신 임시 DB에서 검사합니다.
+// A versionless database from the previous release keeps its invoice and payment rows.
+var legacyPath = Path.Combine(Path.GetTempPath(), $"billing-legacy-{Guid.NewGuid()}.db");
+try
+{
+    var legacyInvoice = new Invoice(900, "987654", "2026-11-20", "2026-11-23", 3, 1.50m, "USD");
+    var legacyPayment = new Payment(Guid.NewGuid().ToString("D"), legacyInvoice.LoanId,
+        legacyInvoice.Amount, legacyInvoice.Currency, "2026-11-23T17:00:00Z");
+    using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={legacyPath}"))
+    {
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            CREATE TABLE invoices (
+              loan_id INTEGER PRIMARY KEY, patron_id TEXT NOT NULL,
+              due_date TEXT NOT NULL, returned_date TEXT NOT NULL,
+              days_overdue INTEGER NOT NULL, amount_cents INTEGER NOT NULL,
+              currency TEXT NOT NULL, issued_at TEXT NOT NULL DEFAULT '');
+            CREATE INDEX ix_invoices_patron_loan ON invoices(patron_id, loan_id DESC);
+            CREATE TABLE payments (
+              request_id TEXT PRIMARY KEY, loan_id INTEGER NOT NULL UNIQUE,
+              amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+              currency TEXT NOT NULL, paid_at TEXT NOT NULL,
+              FOREIGN KEY(loan_id) REFERENCES invoices(loan_id));
+            INSERT INTO invoices (loan_id,patron_id,due_date,returned_date,days_overdue,amount_cents,currency,issued_at)
+              VALUES (900,'987654','2026-11-20','2026-11-23',3,150,'USD','2026-11-23T17:00:00Z');
+            INSERT INTO payments (request_id,loan_id,amount_cents,currency,paid_at)
+              VALUES ($request,900,150,'USD','2026-11-23T17:00:00Z');
+            """;
+        command.Parameters.AddWithValue("$request", legacyPayment.RequestId);
+        command.ExecuteNonQuery();
+        command.CommandText = "PRAGMA user_version";
+        Check((long)command.ExecuteScalar()! == 0, "legacy database starts without a schema version");
+    }
+    using (var store = new InvoiceStore(legacyPath))
+    {
+        Check(store.Find(legacyInvoice.LoanId) == legacyInvoice, "legacy invoice survives schema upgrade");
+        Check(store.FindPayment(legacyPayment.RequestId) == legacyPayment, "legacy payment survives schema upgrade");
+        var migratedInvoice = store.Find(legacyInvoice.LoanId)!;
+        Check(migratedInvoice.Policy == "toronto-calendar-usd-v1" && migratedInvoice.DailyRate == 0.50m
+            && migratedInvoice.MaximumFee == 20m, "legacy invoice receives the v1 fee policy");
+    }
+    using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={legacyPath}"))
+    {
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "PRAGMA user_version";
+        Check((long)command.ExecuteScalar()! == 2, "legacy database migrates from version one to two");
+    }
+}
+finally
+{
+    Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+    File.Delete(legacyPath);
+}
+// Uses a temporary database instead of production data.
 var path = Path.Combine(Path.GetTempPath(), $"billing-check-{Guid.NewGuid()}.db");
 try
 {
@@ -25,17 +80,28 @@ try
     Check(store.JournalMode == "wal", "WAL enabled");
     Console.WriteLine($"SQLite native version {store.SqliteVersion}");
     var invoice = new Invoice(1, "123456", "2026-11-20", "2026-11-23", 3, 1.50m, "USD");
-    // 동시 청구 요청에도 청구서가 하나만 유지되는지 확인합니다.
+    // Confirms concurrent invoice requests leave only one invoice.
     Parallel.For(0, 12, _ => store.CreateOrGet(invoice));
     Check(store.Find(1) == invoice, "concurrent duplicate requests preserve one invoice");
     Check(store.CreateOrGet(invoice with { Amount = 10m }) == invoice, "finalized amount stays fixed");
     Check(new InvoiceStore(path).Find(1) == invoice, "invoice survives store restart");
+    var changedPolicy = FeePolicy.Current with
+    { Version = "toronto-calendar-usd-v2", DailyRateCents = 75, MaximumFeeCents = 3000 };
+    Check(LateFeeCalculator.Calculate(due, due.AddDays(100), changedPolicy).Amount == 30m
+        && store.Find(1) is { Policy: "toronto-calendar-usd-v1", DailyRate: 0.50m, MaximumFee: 20m },
+        "issued invoice retains its v1 policy after a newer policy is used");
+    using (var invoiceJson = JsonDocument.Parse(JsonSerializer.Serialize(
+        store.Find(1), new JsonSerializerOptions(JsonSerializerDefaults.Web))))
+        Check(invoiceJson.RootElement.TryGetProperty("dailyRate", out _)
+            && invoiceJson.RootElement.TryGetProperty("maximumFee", out _)
+            && invoiceJson.RootElement.TryGetProperty("policy", out _),
+            "invoice JSON keeps the existing fee-policy field names");
     void Reject(Action action, int status, string name)
     {
         try { action(); throw new Exception($"Expected rejection: {name}"); }
         catch (BillingException error) { Check(error.StatusCode == status, name); }
     }
-    // 잘못된 금액, 요청 ID, 통화를 거절하는지 확인합니다.
+    // Confirms invalid amounts, request IDs, and currencies are rejected.
     Reject(() => store.CreateOrGet(invoice with { LoanId = 2, Amount = 1.005m }), 400, "fractional cents rejected");
     Reject(() => store.Pay(1, "invalid", 1.5m, "USD"), 400, "invalid request ID rejected");
     Reject(() => store.Pay(1, Guid.NewGuid().ToString(), -1m, "USD"), 400, "negative payment rejected");
@@ -44,7 +110,7 @@ try
     Reject(() => store.Pay(1, Guid.NewGuid().ToString(), 1m, "USD"), 409, "partial payment rejected");
     Reject(() => store.Pay(1, Guid.NewGuid().ToString(), 2m, "USD"), 409, "overpayment rejected");
     Reject(() => store.Pay(999, Guid.NewGuid().ToString(), 1m, "USD"), 404, "missing invoice rejected");
-    // 동일하거나 서로 다른 요청 ID로 동시에 납부해도 한 번만 기록되는지 확인합니다.
+    // Confirms concurrent payments are recorded once with either the same or different request IDs.
     var request = Guid.NewGuid().ToString();
     Parallel.For(0, 12, _ => store.Pay(1, request, 1.5m, "USD"));
     var paid = store.FindPayment(request)!;
@@ -60,11 +126,11 @@ try
         catch (BillingException error) when (error.StatusCode == 409) { Interlocked.Increment(ref conflicts); }
     });
     Check(successes == 1 && conflicts == 11, "different-key concurrent payments have one winner");
-    // 0원 청구서의 상태와 납부 거절을 확인합니다.
+    // Confirms zero-amount invoice status and payment rejection.
     store.CreateOrGet(invoice with { LoanId = 3, Amount = 0, DaysOverdue = 0 });
     Check(store.Details(3)!.Status == "no_payment_required", "zero invoice is not unpaid");
     Reject(() => store.Pay(3, Guid.NewGuid().ToString(), 0m, "USD"), 400, "zero invoice cannot be paid");
-    // 저장 중 고의로 오류를 발생시켜 롤백과 재시도를 확인합니다.
+    // Injects a write failure to confirm rollback and retry behavior.
     store.CreateOrGet(invoice with { LoanId = 4 });
     using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path}"))
     {
@@ -153,7 +219,7 @@ finally
     File.Delete(path);
 }
 
-// DB가 사라졌을 때 상태 점검이 새 DB를 만들지 않고 실패하는지 확인합니다.
+// Confirms health checks fail without recreating a missing database.
 var healthPath = Path.Combine(Path.GetTempPath(), $"billing-health-{Guid.NewGuid()}.db");
 try
 {
@@ -167,7 +233,7 @@ try
 }
 finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); File.Delete(healthPath); }
 
-// 대기열 상한, 시간 제한, 연결 취소 후 처리권 반환을 검사합니다.
+// Checks queue limits, timeouts, and release of capacity after cancellation.
 using (var gate = new BillingWorkLimiter(1, 1, TimeSpan.FromSeconds(1)))
 {
     var active = await gate.EnterAsync(CancellationToken.None);
