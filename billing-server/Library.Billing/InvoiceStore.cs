@@ -1,5 +1,6 @@
 // 청구서와 모의 납부를 SQLite에 저장하고 조회합니다.
 using Microsoft.Data.Sqlite;
+using System.Globalization;
 namespace Library.Billing;
 
 // 청구서, 납부 내역, 잔액과 상태를 담는 자료형입니다.
@@ -12,7 +13,7 @@ public record Invoice(int LoanId, string PatronId, string DueDate, string Return
 }
 
 public record Payment(string RequestId, int LoanId, decimal Amount, string Currency, string PaidAt);
-public record InvoiceDetails(Invoice Invoice, Payment? Payment)
+public record InvoiceDetails(Invoice Invoice, Payment? Payment, string IssuedAt)
 {
     public decimal Balance => Payment is null ? Invoice.Amount : 0m;
     public string Status => Invoice.Amount == 0 ? "no_payment_required" : Payment is null ? "unpaid" : "paid";
@@ -61,7 +62,7 @@ public sealed class InvoiceStore : IDisposable
               loan_id INTEGER PRIMARY KEY, patron_id TEXT NOT NULL,
               due_date TEXT NOT NULL, returned_date TEXT NOT NULL,
               days_overdue INTEGER NOT NULL, amount_cents INTEGER NOT NULL,
-              currency TEXT NOT NULL);
+              currency TEXT NOT NULL, issued_at TEXT NOT NULL DEFAULT '');
             CREATE INDEX IF NOT EXISTS ix_invoices_patron_loan ON invoices(patron_id, loan_id DESC);
             CREATE TABLE IF NOT EXISTS payments (
               request_id TEXT PRIMARY KEY, loan_id INTEGER NOT NULL UNIQUE,
@@ -69,6 +70,19 @@ public sealed class InvoiceStore : IDisposable
               currency TEXT NOT NULL, paid_at TEXT NOT NULL,
               FOREIGN KEY(loan_id) REFERENCES invoices(loan_id));
             """;
+        command.ExecuteNonQuery();
+        command.CommandText = "PRAGMA table_info(invoices)";
+        var hasIssuedAt = false;
+        using (var columns = command.ExecuteReader())
+            while (columns.Read())
+                if (columns.GetString(1) == "issued_at") hasIssuedAt = true;
+        if (!hasIssuedAt)
+        {
+            command.CommandText = "ALTER TABLE invoices ADD COLUMN issued_at TEXT NOT NULL DEFAULT ''";
+            command.ExecuteNonQuery();
+        }
+        // 이전 DB에는 확정 시각이 없으므로 반납 날짜 자정 UTC를 기준값으로 둡니다.
+        command.CommandText = "UPDATE invoices SET issued_at = substr(returned_date,1,10) || 'T00:00:00Z' WHERE issued_at = ''";
         command.ExecuteNonQuery();
     }
 
@@ -108,7 +122,8 @@ public sealed class InvoiceStore : IDisposable
         using var connection = Open();
         using var command = connection.CreateCommand();
         command.CommandText = """
-            INSERT INTO invoices VALUES ($id,$patron,$due,$returned,$days,$cents,$currency)
+            INSERT INTO invoices (loan_id,patron_id,due_date,returned_date,days_overdue,amount_cents,currency,issued_at)
+            VALUES ($id,$patron,$due,$returned,$days,$cents,$currency,$issued)
             ON CONFLICT(loan_id) DO NOTHING;
             """;
         command.Parameters.AddWithValue("$id", invoice.LoanId);
@@ -118,6 +133,7 @@ public sealed class InvoiceStore : IDisposable
         command.Parameters.AddWithValue("$days", invoice.DaysOverdue);
         command.Parameters.AddWithValue("$cents", checked((long)(invoice.Amount * 100m)));
         command.Parameters.AddWithValue("$currency", invoice.Currency);
+        command.Parameters.AddWithValue("$issued", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
         command.ExecuteNonQuery();
         return Find(invoice.LoanId)!;
     }
@@ -125,7 +141,7 @@ public sealed class InvoiceStore : IDisposable
     // 한 번의 조회로 청구서와 납부를 함께 읽습니다. 미납 청구서도 유지합니다.
     private const string DetailsSql = """
         SELECT i.loan_id, i.patron_id, i.due_date, i.returned_date,
-               i.days_overdue, i.amount_cents, i.currency,
+               i.days_overdue, i.amount_cents, i.currency, i.issued_at,
                p.request_id, p.loan_id, p.amount_cents, p.currency, p.paid_at
         FROM invoices AS i LEFT JOIN payments AS p ON p.loan_id = i.loan_id
         """;
@@ -133,8 +149,9 @@ public sealed class InvoiceStore : IDisposable
     private static InvoiceDetails ReadDetails(SqliteDataReader row) => new(
         new(row.GetInt32(0), row.GetString(1), row.GetString(2), row.GetString(3),
             row.GetInt32(4), row.GetInt64(5) / 100m, row.GetString(6)),
-        row.IsDBNull(7) ? null : new(row.GetString(7), row.GetInt32(8),
-            row.GetInt64(9) / 100m, row.GetString(10), row.GetString(11)));
+        row.IsDBNull(8) ? null : new(row.GetString(8), row.GetInt32(9),
+            row.GetInt64(10) / 100m, row.GetString(11), row.GetString(12)),
+        row.GetString(7));
 
     public InvoiceDetails? Details(int loanId)
     {
