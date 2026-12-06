@@ -190,6 +190,8 @@ app.MapGet("/api/invoices/{loanId:int}/details", (int loanId, InvoiceStore store
     store.Details(loanId) is { } details ? Results.Ok(details) : Results.NotFound());
 app.MapGet("/api/members/{patronId}/invoices", (string patronId, InvoiceStore store) =>
     ValidPatron(patronId) ? Results.Ok(store.List(patronId)) : Results.BadRequest(new { error = "Use a 6-digit member ID." }));
+app.MapGet("/api/reports/invoices.xml", (InvoiceStore store) =>
+    Results.Content(InvoiceXml.Export(store.ListAll()), "application/xml", System.Text.Encoding.UTF8));
 app.MapPost("/api/invoices/{loanId:int}/payments", async (int loanId, PaymentRequest payment,
     InvoiceStore store, CancellationToken cancellation) =>
     Results.Ok(await store.PayAsync(loanId, payment.RequestId, payment.Amount, payment.Currency, cancellation)));
