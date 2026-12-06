@@ -1,4 +1,4 @@
-// 도서관 정보 조회부터 연체료 계산, 청구서 발행까지 진행합니다.
+// Coordinates library data lookup, late-fee calculation, and invoice issuance.
 using System.Net;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -9,7 +9,7 @@ public record ReturnItem(int Id, string Title, [property: JsonPropertyName("patr
 
 public sealed class InvoiceDesk(IHttpClientFactory clients, InvoiceStore store)
 {
-    // 도서관 API를 호출하고 응답 오류를 처리합니다.
+    // Calls the library API and handles response errors.
     private async Task<T> ReadLibrary<T>(string path, CancellationToken ct) where T : class
     {
         try
@@ -27,7 +27,7 @@ public sealed class InvoiceDesk(IHttpClientFactory clients, InvoiceStore store)
         { throw new BillingException(502, "Cannot read data from the library. Try again."); }
     }
 
-    // 계산기 화면에 표시할 반납 목록을 가져옵니다.
+    // Gets the returned-loan list shown on the calculator page.
     public async Task<ReturnItem[]> Returns(CancellationToken ct)
     {
         var rows = await ReadLibrary<ReturnItem[]>("api/billing/returned-loans", ct);
@@ -38,7 +38,7 @@ public sealed class InvoiceDesk(IHttpClientFactory clients, InvoiceStore store)
 
     private static bool ValidPatron(string? id) => id is { Length: 6 } && id.All(char.IsAsciiDigit);
 
-    // 반납 정보를 검증하고 청구 금액을 계산합니다. 아직 저장하지는 않습니다.
+    // Validates return data and calculates the amount without saving it.
     public async Task<Invoice> Calculate(int loanId, CancellationToken ct)
     {
         if (loanId <= 0) throw new BillingException(400, "Loan ID must be positive.");
@@ -52,7 +52,7 @@ public sealed class InvoiceDesk(IHttpClientFactory clients, InvoiceStore store)
         return new(loanId, loan.PatronId!, loan.DueDate!, loan.ReturnedDate, fee.DaysOverdue, fee.Amount, fee.Currency);
     }
 
-    // 기존 청구서가 있으면 반환하고, 없으면 계산해서 저장합니다.
+    // Returns an existing invoice or calculates and saves a new one.
     public async Task<Invoice> Issue(int id, CancellationToken ct) =>
         store.Find(id) ?? await store.CreateOrGetAsync(await Calculate(id, ct), ct);
 }
