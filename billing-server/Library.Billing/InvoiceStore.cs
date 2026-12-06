@@ -342,7 +342,6 @@ public sealed class InvoiceStore : IDisposable
 
         if (invoiceAmountCents != (long)(amount * 100))
             throw new BillingException(409, "Pay the exact outstanding amount. Partial payments are not supported.");
-        command.Parameters.AddWithValue("$id", loanId);
         command.CommandText = "SELECT COUNT(*) FROM payments WHERE loan_id=$id";
         if ((long)command.ExecuteScalar()! != 0)
             throw new BillingException(409, "Invoice is already paid. Refresh its status.");
