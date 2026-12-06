@@ -115,5 +115,3 @@ def get_patron_active_loans(patron_id):
     rows = cur.fetchall() or []
     conn.close()
     return [_row_to_dict(r) for r in rows]
-    
-# --- Compatibility aliases for R2 ---
