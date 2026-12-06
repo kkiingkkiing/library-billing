@@ -27,6 +27,7 @@ public sealed class BillingException(int statusCode, string message, int? retryA
 
 public sealed class InvoiceStore : IDisposable
 {
+    private const int CurrentSchemaVersion = 1;
     private readonly string connectionString;
     private readonly BillingWorkLimiter writes = new(1, 256, TimeSpan.FromSeconds(2));
     public string SqliteVersion { get; }
@@ -57,6 +58,20 @@ public sealed class InvoiceStore : IDisposable
         command.CommandText = "PRAGMA journal_mode=WAL";
         JournalMode = (string)command.ExecuteScalar()!;
         if (JournalMode != "wal") throw new InvalidOperationException("Billing requires WAL journal mode.");
+        InitializeSchema(connection);
+    }
+
+    private static void InitializeSchema(SqliteConnection connection)
+    {
+        using var transaction = connection.BeginTransaction(deferred: false);
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "PRAGMA user_version";
+        var version = Convert.ToInt32(command.ExecuteScalar(), CultureInfo.InvariantCulture);
+        if (version > CurrentSchemaVersion)
+            throw new InvalidOperationException($"Database schema version {version} is newer than supported version {CurrentSchemaVersion}.");
+
+        // Schema creation is idempotent and also completes partially initialized databases.
         command.CommandText = """
             CREATE TABLE IF NOT EXISTS invoices (
               loan_id INTEGER PRIMARY KEY, patron_id TEXT NOT NULL,
@@ -71,6 +86,8 @@ public sealed class InvoiceStore : IDisposable
               FOREIGN KEY(loan_id) REFERENCES invoices(loan_id));
             """;
         command.ExecuteNonQuery();
+
+        // Repair databases created before issued_at was added, then record them as schema v1.
         command.CommandText = "PRAGMA table_info(invoices)";
         var hasIssuedAt = false;
         using (var columns = command.ExecuteReader())
@@ -81,9 +98,31 @@ public sealed class InvoiceStore : IDisposable
             command.CommandText = "ALTER TABLE invoices ADD COLUMN issued_at TEXT NOT NULL DEFAULT ''";
             command.ExecuteNonQuery();
         }
-        // Older databases lack an issue timestamp, so use midnight UTC on the return date as a fallback.
         command.CommandText = "UPDATE invoices SET issued_at = substr(returned_date,1,10) || 'T00:00:00Z' WHERE issued_at = ''";
         command.ExecuteNonQuery();
+
+        if (version == 0)
+        {
+            version = 1; // Existing databases without user_version are the current v1 schema.
+            command.CommandText = $"PRAGMA user_version={version}";
+            command.ExecuteNonQuery();
+        }
+
+        while (version < CurrentSchemaVersion)
+        {
+            version++;
+            ApplyMigration(connection, transaction, version);
+            command.CommandText = $"PRAGMA user_version={version}";
+            command.ExecuteNonQuery();
+        }
+        transaction.Commit();
+    }
+
+    private static void ApplyMigration(SqliteConnection connection, SqliteTransaction transaction, int version)
+    {
+        // Future schema changes are applied here in ascending version order.
+        if (version != CurrentSchemaVersion)
+            throw new InvalidOperationException($"No migration is defined for schema version {version}.");
     }
 
     // Opens a database connection and enables foreign-key checks.
@@ -107,7 +146,10 @@ public sealed class InvoiceStore : IDisposable
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT * FROM invoices WHERE loan_id = $id";
+        command.CommandText = """
+            SELECT loan_id, patron_id, due_date, returned_date, days_overdue, amount_cents, currency
+            FROM invoices WHERE loan_id = $id
+            """;
         command.Parameters.AddWithValue("$id", loanId);
         using var row = command.ExecuteReader();
         return row.Read() ? new(row.GetInt32(0), row.GetString(1), row.GetString(2),
@@ -197,7 +239,10 @@ public sealed class InvoiceStore : IDisposable
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT * FROM payments WHERE request_id=$request";
+        command.CommandText = """
+            SELECT request_id, loan_id, amount_cents, currency, paid_at
+            FROM payments WHERE request_id=$request
+            """;
         command.Parameters.AddWithValue("$request", requestId);
         using var row = command.ExecuteReader();
         return row.Read() ? ReadPayment(row) : null;
@@ -231,7 +276,10 @@ public sealed class InvoiceStore : IDisposable
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
         // Returns the original receipt when the same request is retried.
-        command.CommandText = "SELECT * FROM payments WHERE request_id=$request";
+        command.CommandText = """
+            SELECT request_id, loan_id, amount_cents, currency, paid_at
+            FROM payments WHERE request_id=$request
+            """;
         command.Parameters.AddWithValue("$request", requestId);
         using (var row = command.ExecuteReader())
         {
@@ -254,7 +302,10 @@ public sealed class InvoiceStore : IDisposable
         if ((long)command.ExecuteScalar()! != 0)
             throw new BillingException(409, "Invoice is already paid. Refresh its status.");
         var payment = new Payment(requestId, loanId, amount, currency, DateTimeOffset.UtcNow.ToString("O"));
-        command.CommandText = "INSERT INTO payments VALUES($request,$id,$cents,$currency,$at)";
+        command.CommandText = """
+            INSERT INTO payments (request_id, loan_id, amount_cents, currency, paid_at)
+            VALUES ($request,$id,$cents,$currency,$at)
+            """;
         command.Parameters.AddWithValue("$request", requestId);
         command.Parameters.AddWithValue("$cents", (long)(amount * 100));
         command.Parameters.AddWithValue("$currency", currency);
