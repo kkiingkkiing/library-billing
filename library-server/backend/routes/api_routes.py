@@ -4,7 +4,7 @@ API Routes - JSON API endpoints
 """
 
 from flask import Blueprint, jsonify, request
-from backend.library_service import calculate_late_fee_for_book, search_books_in_catalog
+from backend.library_service import search_books_in_catalog
 
 api_bp = Blueprint('api', __name__, url_prefix='/api')
 
@@ -55,38 +55,6 @@ def billing_loan(loan_id):
                        returned_date=local_date(row['return_date']) if row['return_date'] else None)
     except (ValueError, TypeError):
         return jsonify(error='Invalid stored loan date.'), 500
-
-@api_bp.route('/late_fee/<patron_id>/<int:book_id>')
-def get_late_fee(patron_id, book_id):
-    """
-    Calculate late fee for a specific book borrowed by a patron.
-    API endpoint for R4: Late Fee Calculation
-    """
-    result = calculate_late_fee_for_book(patron_id, book_id)
-    return jsonify(result), 501 if 'not implemented' in result.get('status', '') else 200
-
-@api_bp.route('/search')
-def search_books_api():
-    """
-    Search for books via API endpoint.
-    Alternative API interface for R5: Book Search Functionality
-    """
-    search_term = request.args.get('q', '').strip()
-    search_type = request.args.get('type', 'title')
-    
-    if not search_term:
-        return jsonify({'error': 'Search term is required'}), 400
-    
-    # Use business logic function
-    books = search_books_in_catalog(search_term, search_type)
-    
-    return jsonify({
-        'search_term': search_term,
-        'search_type': search_type,
-        'results': books,
-        'count': len(books)
-    })
-
 
 from backend.database import get_all_books, get_book_by_id
 from backend.library_service import get_patron_active_loans, borrow_book_by_patron, return_book_by_patron
