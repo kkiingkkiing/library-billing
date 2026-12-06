@@ -3,6 +3,7 @@ import hmac
 import re
 import secrets
 import sqlite3
+import click
 from datetime import timedelta
 from pathlib import Path
 from flask import Blueprint, current_app, g, session, request, redirect, render_template, jsonify
@@ -44,6 +45,24 @@ def init_auth(app):
     app.register_blueprint(auth)
     app.before_request(authorize)
 
+    @app.cli.command('set-user-role')
+    @click.argument('login_id')
+    @click.argument('role', type=click.Choice(['member', 'admin'], case_sensitive=False))
+    def set_user_role(login_id, role):
+        """Provision an account role from the trusted local server environment."""
+        conn = get_db_connection()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            cursor = conn.execute('UPDATE users SET role=? WHERE email=?',
+                                  (role.casefold(), login_id.strip().casefold()))
+            if cursor.rowcount != 1:
+                conn.rollback()
+                raise click.ClickException('Login ID not found; no role was changed.')
+            conn.commit()
+        finally:
+            conn.close()
+        click.echo(f'Updated role for {login_id.strip()} to {role.casefold()}.')
+
 def deny(message, status=403):
     return jsonify(error=message), status
 
@@ -84,6 +103,8 @@ def authorize():
     if not g.user:
         return
     admin = g.user['role'] == 'admin'
+    if path.startswith('/billing-service/api/reports/') and not admin:
+        return deny('Administrator access required.')
     # Authorize resource ownership before passing requests to C#.
     patron_match = re.search(r'/(?:members|loans|late_fee)/(\d{6})(?:/|$)', path)
     if patron_match and not admin and patron_match[1] != g.user['patron_id']:
