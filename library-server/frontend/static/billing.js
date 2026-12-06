@@ -33,8 +33,11 @@ function renderInvoice(details, parent) {
     ['Due date', invoice.dueDate], ['Return date', invoice.returnedDate],
     ['Calculation', `${invoice.daysOverdue} days × ${money(invoice.dailyRate)} (cap ${money(invoice.maximumFee)})`],
     ['Invoice amount', money(invoice.amount)], ['Balance', money(balance)],
-    ['Status', { paid: 'Paid', unpaid: 'Unpaid', no_payment_required: 'No payment required' }[status]]
+    ['Status', { paid: 'Paid', unpaid: 'Unpaid', no_payment_required: 'No payment required', waived: 'Waived',
+      void: 'Void', refunded: 'Refunded', partially_refunded: 'Partially refunded' }[status]]
   ]) { element('dt', label, facts); element('dd', value, facts); }
+  for (const adjustment of details.adjustments || [])
+    element('p', `${adjustment.kind[0].toUpperCase()}${adjustment.kind.slice(1)} ${money(adjustment.amount)} · ${adjustment.reason}`, card);
   if (payment) {
     element('p', `Demo payment receipt: ${payment.requestId} · ${payment.paidAt}`, card);
     localStorage.removeItem(pendingKey(invoice.loanId));
@@ -48,7 +51,7 @@ function renderInvoice(details, parent) {
     // Persist before sending so refresh/response loss reuses the same request.
     localStorage.setItem(key, requestId);
     try {
-      await api(`/api/invoices/${invoice.loanId}/payments`, { requestId, amount: invoice.amount, currency: invoice.currency });
+      await api(`/api/invoices/${invoice.loanId}/payments`, { requestId, amount: balance, currency: invoice.currency });
       localStorage.removeItem(key);
       notice.textContent = 'Demo payment complete. No real money was charged.';
     } catch (error) {

@@ -38,7 +38,7 @@ def active(patron_id):
 def bridge(path):
     allowed = {
         'GET': r'(members/[0-9]{6}/(invoices|unbilled)|invoices/[0-9]+(/details)?|payments/[0-9a-fA-F-]{36}|loans/[0-9]+/quote|reports/invoices\.xml|reports/monthly|audit/loans/[0-9]+)',
-        'POST': r'invoices/[0-9]+(/payments)?',
+        'POST': r'invoices/[0-9]+(/payments|/adjustments)?',
     }
     if not re.fullmatch(allowed[request.method], path):
         return jsonify(error='Unknown billing operation.'), 404

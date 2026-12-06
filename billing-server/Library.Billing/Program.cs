@@ -232,6 +232,9 @@ app.MapPost("/api/invoices/{loanId:int}/payments", async (int loanId, PaymentReq
     InvoiceStore store, HttpContext context, CancellationToken cancellation) =>
     Results.Ok(await store.PayAsync(loanId, payment.RequestId, payment.Amount, payment.Currency,
         cancellation, Actor(context))));
+app.MapPost("/api/invoices/{loanId:int}/adjustments", async (int loanId, AdjustmentRequest adjustment,
+    InvoiceStore store, HttpContext context, CancellationToken cancellation) =>
+    Results.Ok(await store.AdjustAsync(loanId, adjustment, Actor(context), cancellation)));
 app.MapGet("/api/audit/loans/{loanId:int}", async (int loanId, InvoiceStore store, AccessLog accessLog,
     CancellationToken ct) => await accessLog.FlushAsync(TimeSpan.FromSeconds(2), ct)
         ? Results.Ok(store.AuditFor(loanId))

@@ -40,6 +40,7 @@ def test_accounts_ownership_csrf_and_logout(tmp_path):
     assert bob.get(f'/billing-service/api/invoices/{loan_id}').status_code == 404
     assert bob.get(f'/billing-service/api/members/{alice_id}/invoices').status_code == 403
     assert alice.get(f'/billing-service/api/audit/loans/{loan_id}').status_code == 403
+    assert alice.post(f'/billing-service/api/invoices/{loan_id}/adjustments', json={}).status_code == 403
     assert alice.get('/my-loans').status_code == 200
     assert alice.post('/logout').status_code == 302
     assert alice.get('/my-loans').status_code == 302

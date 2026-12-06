@@ -27,11 +27,31 @@ public record Invoice(int LoanId, string PatronId, string DueDate, string Return
     public string Policy => PolicyVersion;
 }
 
+public record AdjustmentRequest(string? AdjustmentId, string? Kind, decimal Amount, string? Currency, string? Reason);
 public record Payment(string RequestId, int LoanId, decimal Amount, string Currency, string PaidAt);
-public record InvoiceDetails(Invoice Invoice, Payment? Payment, string IssuedAt, string IssuedBy = "legacy")
+// Corrections never change the invoice or payment rows; they are appended as adjustments.
+// waiver and void reduce what is owed before payment. A refund reduces the charge and returns
+// the same amount of money, so it never changes the balance.
+public record Adjustment(string AdjustmentId, int LoanId, string Kind, decimal Amount, string Currency,
+    string Reason, string CreatedAt, string CreatedBy);
+
+public record InvoiceDetails(Invoice Invoice, Payment? Payment, string IssuedAt, string IssuedBy = "legacy",
+    IReadOnlyList<Adjustment>? Adjustments = null)
 {
-    public decimal Balance => Payment is null ? Invoice.Amount : 0m;
-    public string Status => Invoice.Amount == 0 ? "no_payment_required" : Payment is null ? "unpaid" : "paid";
+    public IReadOnlyList<Adjustment> Adjustments { get; init; } = Adjustments ?? [];
+    public decimal Waived => Adjustments.Where(a => a.Kind is "waiver" or "void").Sum(a => a.Amount);
+    public decimal Refunded => Adjustments.Where(a => a.Kind == "refund").Sum(a => a.Amount);
+    public decimal Balance => Invoice.Amount - Waived - (Payment?.Amount ?? 0m);
+    public string Status =>
+        Adjustments.Any(a => a.Kind == "void") ? "void"
+        : Invoice.Amount == 0 ? "no_payment_required"
+        : Payment is not null ? (Refunded == 0 ? "paid" : Refunded == Payment.Amount ? "refunded" : "partially_refunded")
+        : Balance == 0 ? "waived" : "unpaid";
+
+    public virtual bool Equals(InvoiceDetails? other) => other is not null && Invoice == other.Invoice
+        && Payment == other.Payment && IssuedAt == other.IssuedAt && IssuedBy == other.IssuedBy
+        && Adjustments.SequenceEqual(other.Adjustments);
+    public override int GetHashCode() => HashCode.Combine(Invoice, Payment, IssuedAt, IssuedBy, Adjustments.Count);
 }
 // Carries a business error's status code and message.
 public sealed class BillingException(int statusCode, string message, int? retryAfterSeconds = null) : Exception(message)
@@ -42,7 +62,7 @@ public sealed class BillingException(int statusCode, string message, int? retryA
 
 public sealed class InvoiceStore : IDisposable
 {
-    private const int CurrentSchemaVersion = 3;
+    private const int CurrentSchemaVersion = 4;
     private readonly string connectionString;
     private readonly BillingWorkLimiter writes = new(1, 256, TimeSpan.FromSeconds(2));
     public string SqliteVersion { get; }
@@ -154,6 +174,29 @@ public sealed class InvoiceStore : IDisposable
             command.ExecuteNonQuery();
             return;
         }
+        if (version == 4)
+        {
+            command.CommandText = """
+                CREATE TABLE adjustments (
+                  adjustment_id TEXT PRIMARY KEY,
+                  loan_id INTEGER NOT NULL REFERENCES invoices(loan_id),
+                  kind TEXT NOT NULL CHECK(kind IN ('waiver','void','refund')),
+                  amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+                  currency TEXT NOT NULL, reason TEXT NOT NULL CHECK(length(trim(reason)) >= 3),
+                  created_at TEXT NOT NULL, created_by TEXT NOT NULL);
+                CREATE INDEX ix_adjustments_loan ON adjustments(loan_id, created_at);
+                CREATE TRIGGER adjustments_no_update BEFORE UPDATE ON adjustments
+                  BEGIN SELECT RAISE(ABORT, 'adjustments are append-only'); END;
+                CREATE TRIGGER adjustments_no_delete BEFORE DELETE ON adjustments
+                  BEGIN SELECT RAISE(ABORT, 'adjustments are append-only'); END;
+                CREATE TRIGGER payments_no_update BEFORE UPDATE ON payments
+                  BEGIN SELECT RAISE(ABORT, 'payments are append-only'); END;
+                CREATE TRIGGER payments_no_delete BEFORE DELETE ON payments
+                  BEGIN SELECT RAISE(ABORT, 'payments are append-only'); END;
+                """;
+            command.ExecuteNonQuery();
+            return;
+        }
         throw new InvalidOperationException($"No migration is defined for schema version {version}.");
     }
 
@@ -251,7 +294,36 @@ public sealed class InvoiceStore : IDisposable
         command.CommandText = DetailsSql + " WHERE i.loan_id=$id";
         command.Parameters.AddWithValue("$id", loanId);
         using var row = command.ExecuteReader();
-        return row.Read() ? ReadDetails(row) : null;
+        if (!row.Read()) return null;
+        var details = ReadDetails(row);
+        row.Close();
+        return WithAdjustments(connection, [details], "WHERE loan_id=$id", loanId)[0];
+    }
+
+    private const string AdjustmentSql = """
+        SELECT adjustment_id, loan_id, kind, amount_cents, currency, reason, created_at, created_by
+        FROM adjustments
+        """;
+
+    private static Adjustment ReadAdjustment(SqliteDataReader row) => new(row.GetString(0), row.GetInt32(1),
+        row.GetString(2), row.GetInt64(3) / 100m, row.GetString(4), row.GetString(5), row.GetString(6), row.GetString(7));
+
+    // Loads adjustments in one query and attaches them to their invoices.
+    private static IReadOnlyList<InvoiceDetails> WithAdjustments(SqliteConnection connection,
+        IReadOnlyList<InvoiceDetails> invoices, string filter, object? value)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = AdjustmentSql + " " + filter + " ORDER BY created_at, adjustment_id";
+        if (value is not null) command.Parameters.AddWithValue(filter.Contains("$id") ? "$id" : "$patron", value);
+        var byLoan = new Dictionary<int, List<Adjustment>>();
+        using (var rows = command.ExecuteReader())
+            while (rows.Read())
+            {
+                var adjustment = ReadAdjustment(rows);
+                if (!byLoan.TryGetValue(adjustment.LoanId, out var list)) byLoan[adjustment.LoanId] = list = [];
+                list.Add(adjustment);
+            }
+        return invoices.Select(x => byLoan.TryGetValue(x.Invoice.LoanId, out var list) ? x with { Adjustments = list } : x).ToArray();
     }
 
     // Uses the member index to load the list without querying the database for each item.
@@ -261,10 +333,11 @@ public sealed class InvoiceStore : IDisposable
         using var command = connection.CreateCommand();
         command.CommandText = DetailsSql + " WHERE i.patron_id=$patron ORDER BY i.loan_id DESC";
         command.Parameters.AddWithValue("$patron", patronId);
-        using var rows = command.ExecuteReader();
         var result = new List<InvoiceDetails>();
-        while (rows.Read()) result.Add(ReadDetails(rows));
-        return result;
+        using (var rows = command.ExecuteReader())
+            while (rows.Read()) result.Add(ReadDetails(rows));
+        return WithAdjustments(connection, result,
+            "WHERE loan_id IN (SELECT loan_id FROM invoices WHERE patron_id=$patron)", patronId);
     }
 
     // Stable export order makes repeated exports easy to compare and de-duplicate.
@@ -273,10 +346,10 @@ public sealed class InvoiceStore : IDisposable
         using var connection = Open();
         using var command = connection.CreateCommand();
         command.CommandText = DetailsSql + " ORDER BY i.loan_id";
-        using var rows = command.ExecuteReader();
         var result = new List<InvoiceDetails>();
-        while (rows.Read()) result.Add(ReadDetails(rows));
-        return result;
+        using (var rows = command.ExecuteReader())
+            while (rows.Read()) result.Add(ReadDetails(rows));
+        return WithAdjustments(connection, result, "", null);
     }
 
     // Converts a database payment row to the application model.
@@ -310,6 +383,98 @@ public sealed class InvoiceStore : IDisposable
     {
         using var lease = await writes.EnterAsync(cancellation);
         return CreateOrGet(invoice, actor);
+    }
+
+    public async Task<Adjustment> AdjustAsync(int loanId, AdjustmentRequest request, string actor,
+        CancellationToken cancellation)
+    {
+        using var lease = await writes.EnterAsync(cancellation);
+        return Adjust(loanId, request, actor);
+    }
+
+    // Appends a waiver, void or refund. The same adjustment ID with the same request returns the original.
+    public Adjustment Adjust(int loanId, AdjustmentRequest request, string actor = AuditTrail.System)
+    {
+        if (!Guid.TryParseExact(request.AdjustmentId, "D", out var key) || key == Guid.Empty)
+            throw new BillingException(400, "Adjustment ID must be a non-empty UUID.");
+        var id = key.ToString("D");
+        if (request.Kind is not ("waiver" or "void" or "refund"))
+            throw new BillingException(400, "Kind must be waiver, void or refund.");
+        if (request.Amount <= 0 || request.Amount * 100 != decimal.Truncate(request.Amount * 100))
+            throw new BillingException(400, "Use a positive amount with at most two decimal places.");
+        var reason = request.Reason?.Trim() ?? "";
+        if (reason.Length is < 3 or > 500)
+            throw new BillingException(400, "Give a reason between 3 and 500 characters.");
+        var cents = (long)(request.Amount * 100);
+
+        using var connection = Open();
+        using var transaction = connection.BeginTransaction(deferred: false);
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = AdjustmentSql + " WHERE adjustment_id=$adjustment";
+        command.Parameters.AddWithValue("$adjustment", id);
+        using (var row = command.ExecuteReader())
+            if (row.Read())
+            {
+                var existing = ReadAdjustment(row);
+                if (existing.LoanId != loanId || existing.Kind != request.Kind || existing.Amount != request.Amount
+                    || existing.Currency != request.Currency || existing.Reason != reason)
+                    throw new BillingException(409, "Adjustment ID was already used for a different adjustment.");
+                return existing;
+            }
+
+        command.Parameters.AddWithValue("$id", loanId);
+        command.CommandText = """
+            SELECT i.amount_cents, i.currency, p.amount_cents,
+              (SELECT COALESCE(SUM(amount_cents),0) FROM adjustments WHERE loan_id=i.loan_id AND kind IN ('waiver','void')),
+              (SELECT COALESCE(SUM(amount_cents),0) FROM adjustments WHERE loan_id=i.loan_id AND kind='refund'),
+              (SELECT COUNT(*) FROM adjustments WHERE loan_id=i.loan_id AND kind='void')
+            FROM invoices i LEFT JOIN payments p ON p.loan_id=i.loan_id WHERE i.loan_id=$id
+            """;
+        long charged, paid, waived, refunded;
+        string currency;
+        bool isVoid;
+        using (var row = command.ExecuteReader())
+        {
+            if (!row.Read()) throw new BillingException(404, "Invoice not found.");
+            charged = row.GetInt64(0); currency = row.GetString(1);
+            paid = row.IsDBNull(2) ? 0 : row.GetInt64(2);
+            waived = row.GetInt64(3); refunded = row.GetInt64(4); isVoid = row.GetInt64(5) > 0;
+        }
+        if (request.Currency != currency) throw new BillingException(400, "Adjustment must use the invoice currency.");
+        if (isVoid) throw new BillingException(409, "Invoice is already void.");
+        var remaining = charged - waived - paid;
+        switch (request.Kind)
+        {
+            case "void" when paid > 0:
+            case "waiver" when paid > 0:
+                throw new BillingException(409, "Invoice is paid. Use a refund instead.");
+            case "void" when cents != remaining:
+                throw new BillingException(409, "A void must cancel the full outstanding amount.");
+            case "waiver" when cents > remaining:
+                throw new BillingException(409, "Waiver exceeds the outstanding amount.");
+            case "refund" when paid == 0:
+                throw new BillingException(409, "Invoice has no payment to refund.");
+            case "refund" when cents > paid - refunded:
+                throw new BillingException(409, "Refund exceeds the amount paid and not yet refunded.");
+        }
+
+        var adjustment = new Adjustment(id, loanId, request.Kind, request.Amount, currency, reason, AuditTrail.Now(), actor);
+        command.CommandText = """
+            INSERT INTO adjustments (adjustment_id, loan_id, kind, amount_cents, currency, reason, created_at, created_by)
+            VALUES ($adjustment, $id, $kind, $cents, $currency, $reason, $at, $actor)
+            """;
+        command.Parameters.AddWithValue("$kind", adjustment.Kind);
+        command.Parameters.AddWithValue("$cents", cents);
+        command.Parameters.AddWithValue("$currency", currency);
+        command.Parameters.AddWithValue("$reason", reason);
+        command.Parameters.AddWithValue("$at", adjustment.CreatedAt);
+        command.Parameters.AddWithValue("$actor", actor);
+        command.ExecuteNonQuery();
+        AuditTrail.Append(connection, transaction, actor, "adjustment." + adjustment.Kind, loanId, id, null,
+            $"amount_cents={cents} currency={currency}");
+        transaction.Commit();
+        return adjustment;
     }
 
     // Records who read billing records, several reads per transaction.
@@ -385,6 +550,18 @@ public sealed class InvoiceStore : IDisposable
         if (amount * 100 > maximumFeeCents || currency != invoiceCurrency)
             throw new BillingException(400, "Payment must use the invoice currency and stay within its fee policy.");
 
+        command.CommandText = """
+            SELECT COALESCE(SUM(amount_cents), 0), COALESCE(MAX(kind = 'void'), 0)
+            FROM adjustments WHERE loan_id=$id AND kind IN ('waiver','void')
+            """;
+        using (var waived = command.ExecuteReader())
+        {
+            waived.Read();
+            if (waived.GetInt64(1) == 1) throw new BillingException(409, "Invoice is void and cannot be paid.");
+            invoiceAmountCents -= waived.GetInt64(0);
+        }
+        if (invoiceAmountCents == 0)
+            throw new BillingException(409, "Invoice has no outstanding balance.");
         if (invoiceAmountCents != (long)(amount * 100))
             throw new BillingException(409, "Pay the exact outstanding amount. Partial payments are not supported.");
         command.CommandText = "SELECT COUNT(*) FROM payments WHERE loan_id=$id";

@@ -66,7 +66,7 @@ try
         connection.Open();
         using var command = connection.CreateCommand();
         command.CommandText = "PRAGMA user_version";
-        Check((long)command.ExecuteScalar()! == 3, "legacy database migrates through every schema version");
+        Check((long)command.ExecuteScalar()! == 4, "legacy database migrates through every schema version");
     }
 }
 finally
@@ -194,7 +194,7 @@ try
     var exportRoot = export.Root!;
     var exportedInvoice = exportRoot.Elements("invoice")
         .Single(x => (int)x.Element("loanId")! == 1);
-    Check((string?)exportRoot.Attribute("schemaVersion") == "1.0"
+    Check((string?)exportRoot.Attribute("schemaVersion") == "1.1"
         && exportRoot.Elements("invoice").Count() == 7, "XML export has a versioned complete invoice list");
     Check((string?)exportRoot.Attribute("generatedAtUtc") == "2026-12-01T17:00:00.0000000+00:00"
         && (string?)exportedInvoice.Attribute("invoiceId") == "INV-00000001"
@@ -208,6 +208,74 @@ try
         [new InvoiceDetails(invoice with { PatronId = "A&B<" }, null, "2026-11-23T17:00:00Z")], exportTime));
     Check((string?)escaped.Root!.Element("invoice")!.Element("patronId") == "A&B<",
         "XML export safely escapes user-controlled text");
+    // Corrections are appended; invoice and payment rows never change.
+    AdjustmentRequest Adj(string kind, decimal amount, string? id = null) =>
+        new(id ?? Guid.NewGuid().ToString(), kind, amount, "USD", "Billing correction");
+    var ledger = invoice with { PatronId = "555555" };
+    store.CreateOrGet(ledger with { LoanId = 20 });
+    store.Adjust(20, Adj("waiver", 0.50m), "user:7:admin");
+    Check(store.Details(20) is { Balance: 1.00m, Status: "unpaid" } && store.Find(20)!.Amount == 1.50m,
+        "partial waiver lowers balance and keeps the original invoice amount");
+    Reject(() => store.Pay(20, Guid.NewGuid().ToString(), 1.5m, "USD"), 409, "payment must match balance after waiver");
+    var afterWaiver = store.Pay(20, Guid.NewGuid().ToString(), 1.0m, "USD");
+    Check(store.Details(20) is { Balance: 0m, Status: "paid" }, "paying the reduced balance settles the invoice");
+    Reject(() => store.Adjust(20, Adj("waiver", 0.10m)), 409, "paid invoice cannot be waived");
+    Reject(() => store.Adjust(20, Adj("refund", 1.01m)), 409, "refund cannot exceed amount paid");
+    var refundId = Guid.NewGuid().ToString();
+    var refund = store.Adjust(20, Adj("refund", 0.40m, refundId), "user:7:admin");
+    Check(store.Adjust(20, Adj("refund", 0.40m, refundId.ToUpperInvariant())) == refund,
+        "refund retry with the same ID returns the original");
+    Reject(() => store.Adjust(20, Adj("refund", 0.60m, refundId)), 409, "same adjustment ID with different amount rejected");
+    Check(store.Details(20) is { Balance: 0m, Refunded: 0.40m, Status: "partially_refunded" }
+        && store.FindPayment(afterWaiver.RequestId) == afterWaiver, "partial refund keeps the payment record");
+    Reject(() => store.Adjust(20, Adj("refund", 0.61m)), 409, "total refunds cannot exceed payment");
+    store.Adjust(20, Adj("refund", 0.60m));
+    Check(store.Details(20)!.Status == "refunded", "full refund is shown as refunded");
+    store.CreateOrGet(ledger with { LoanId = 21 });
+    Reject(() => store.Adjust(21, Adj("void", 1.00m)), 409, "void must cancel the full outstanding amount");
+    Reject(() => store.Adjust(21, Adj("refund", 1.00m)), 409, "unpaid invoice cannot be refunded");
+    store.Adjust(21, Adj("void", 1.50m));
+    Check(store.Details(21) is { Balance: 0m, Status: "void" }, "void cancels the invoice");
+    Reject(() => store.Pay(21, Guid.NewGuid().ToString(), 1.5m, "USD"), 409, "void invoice cannot be paid");
+    Reject(() => store.Adjust(21, Adj("waiver", 0.10m)), 409, "void invoice takes no further adjustments");
+    store.CreateOrGet(ledger with { LoanId = 22 });
+    store.Adjust(22, Adj("waiver", 1.50m));
+    Check(store.Details(22)!.Status == "waived", "fully waived invoice needs no payment");
+    Reject(() => store.Pay(22, Guid.NewGuid().ToString(), 1.5m, "USD"), 409, "fully waived invoice cannot be paid");
+    Reject(() => store.Adjust(22, new(Guid.NewGuid().ToString(), "waiver", 0.1m, "USD", " ")), 400, "adjustment needs a reason");
+    Reject(() => store.Adjust(22, Adj("credit", 0.1m)), 400, "unknown adjustment kind rejected");
+    store.CreateOrGet(ledger with { LoanId = 23 });
+    int voids = 0, voidConflicts = 0;
+    Parallel.For(0, 8, _ => {
+        try { store.Adjust(23, Adj("void", 1.5m)); Interlocked.Increment(ref voids); }
+        catch (BillingException error) when (error.StatusCode == 409) { Interlocked.Increment(ref voidConflicts); }
+    });
+    Check(voids == 1 && voidConflicts == 7, "concurrent voids have one winner");
+    Check(store.AuditFor(20).Count(e => e.Action.StartsWith("adjustment.")) == 3, "each adjustment is audited once");
+    store.CreateOrGet(ledger with { LoanId = 24 });
+    var period = DateOnly.FromDateTime(DateTime.UtcNow);
+    var monthStart = new DateOnly(period.Year, period.Month, 1);
+    var month = MonthlyReportCalculator.Create(store.List("555555"), monthStart.AddMonths(-1), monthStart.AddMonths(2))
+        .Currencies.Single();
+    Check(month is { Billed: 7.50m, Discounts: 6.00m, Payments: 1.00m, Refunds: 1.00m, ClosingBalance: 1.50m }
+        && month.AdjustmentDetails.Count == 6, "monthly report reconciles waivers, voids and refunds");
+    Check(store.List("555555").Sum(x => x.Balance) == month.ClosingBalance, "report closing balance matches invoice balances");
+    var ledgerXml = XDocument.Parse(InvoiceXml.Export(store.List("555555"), exportTime));
+    Check(ledgerXml.Root!.Elements("invoice").Single(x => (int)x.Element("loanId")! == 20)
+        .Elements("adjustment").Count() == 3, "XML export lists appended adjustments");
+    using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path}"))
+    {
+        connection.Open();
+        using var command = connection.CreateCommand();
+        foreach (var tamper in new[] { "UPDATE adjustments SET amount_cents=1", "DELETE FROM adjustments",
+                                       "UPDATE payments SET amount_cents=1", "DELETE FROM payments" })
+        {
+            command.CommandText = tamper;
+            try { command.ExecuteNonQuery(); throw new Exception("Expected append-only rejection: " + tamper); }
+            catch (Microsoft.Data.Sqlite.SqliteException error) when (error.Message.Contains("append-only")) { }
+        }
+        Check(true, "adjustments and payments cannot be edited or deleted");
+    }
     store.RecordAccess([new(AuditTrail.Now(), "user:7:admin", "read /api/invoices/{loanId:int}", 1, "req-1", 200, "/api/invoices/1")]);
     Check(store.AuditFor(1)[^1] is { Action: "read /api/invoices/{loanId:int}", Status: 200, RequestId: "req-1" },
         "reads are recorded with caller and status");

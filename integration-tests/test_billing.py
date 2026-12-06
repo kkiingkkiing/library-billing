@@ -395,3 +395,27 @@ def test_audit_trail_records_actor_for_writes_and_reads(billing_url, app):
     assert events[2]['requestId'] == request_id and events[1]['status'] == 200
     # Reading the audit trail is itself recorded.
     assert call('/api/audit/loans/1')[-1]['action'] == 'read /api/audit/loans/{loanId:int}'
+
+
+def test_refund_is_appended_without_changing_payment(billing_url, app):
+    def call(path, method='GET', body=None):
+        request = Request(billing_url + path, method=method,
+                          data=json.dumps(body).encode() if body is not None else None,
+                          headers={'Content-Type': 'application/json', 'X-Actor': 'user:1:admin',
+                                   'X-Service-Token': app.config['BILLING_SERVICE_TOKEN']})
+        try:
+            with urlopen(request, timeout=10) as response:
+                return response.status, json.load(response)
+        except HTTPError as error:
+            return error.code, json.load(error)
+
+    call('/api/invoices/1', 'POST')
+    payment = call('/api/invoices/1/payments', 'POST', dict(requestId=str(uuid.uuid4()), amount=1.5, currency='USD'))[1]
+    refund = dict(adjustmentId=str(uuid.uuid4()), kind='refund', amount=1.5, currency='USD', reason='Book was returned on time')
+    status, created = call('/api/invoices/1/adjustments', 'POST', refund)
+    assert status == 200 and created['createdBy'] == 'user:1:admin'
+    assert call('/api/invoices/1/adjustments', 'POST', refund) == (200, created)
+    details = call('/api/invoices/1/details')[1]
+    assert details['status'] == 'refunded' and details['payment'] == payment and details['invoice']['amount'] == 1.5
+    assert call('/api/invoices/1/adjustments', 'POST', dict(refund, adjustmentId=str(uuid.uuid4())))[0] == 409
+    assert call('/api/invoices/1/adjustments', 'POST', dict(refund, reason=''))[0] == 400
