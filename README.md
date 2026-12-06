@@ -58,11 +58,11 @@ Use Python 3.12 and the .NET 10 SDK:
 python3.12 -m venv .venv
 .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/playwright install chromium
-dotnet run --project billing-server/tests/Library.Billing.Checks
+dotnet test billing-server/tests/Library.Billing.Tests
 sh test.sh -q
 ```
 
-See `library-server/tests/`, `integration-tests/`, and `billing-server/tests/Library.Billing.Checks/`. Browser tests require Chromium. This export excludes existing databases, keys, backups and local execution environments.
+See `library-server/tests/`, `integration-tests/`, and `billing-server/tests/Library.Billing.Tests/` (xUnit; each test uses its own temporary database). Browser tests require Chromium. This export excludes existing databases, keys, backups and local execution environments.
 
 ## Export validation (2026-11-30)
 

@@ -17,7 +17,10 @@ def test_real_dotnet_integration(app, live_url, tmp_path):
     local_sdk = root / '.tools/dotnet/dotnet'
     dotnet = str(local_sdk) if local_sdk.is_file() else 'dotnet'
     if not (root / 'billing-server/Library.Billing/bin/Debug/net10.0/Library.Billing.dll').exists():
-        pytest.skip('Build billing-server/Library.Billing before running the integration test.')
+        message = 'Build billing-server/Library.Billing before running the integration test.'
+        if os.environ.get('CI'):
+            pytest.fail(message)  # never let CI pass by silently skipping the real C# integration
+        pytest.skip(message)
     with app.app_context():
         conn = get_db_connection()
         conn.execute("UPDATE borrow_records SET due_date='2026-11-20T12:00:00', return_date='2026-11-23T12:00:00' WHERE id=1")
