@@ -37,7 +37,7 @@ def active(patron_id):
 @billing_bp.route('/billing-service/api/<path:path>', methods=['GET', 'POST'])
 def bridge(path):
     allowed = {
-        'GET': r'(members/[0-9]{6}/(invoices|unbilled)|invoices/[0-9]+(/details)?|payments/[0-9a-fA-F-]{36}|loans/[0-9]+/quote|reports/invoices\\.xml|reports/monthly)',
+        'GET': r'(members/[0-9]{6}/(invoices|unbilled)|invoices/[0-9]+(/details)?|payments/[0-9a-fA-F-]{36}|loans/[0-9]+/quote|reports/invoices\.xml|reports/monthly)',
         'POST': r'invoices/[0-9]+(/payments)?',
     }
     if not re.fullmatch(allowed[request.method], path):
