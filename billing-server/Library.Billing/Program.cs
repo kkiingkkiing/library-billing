@@ -110,7 +110,7 @@ app.Use(async (context, next) =>
     }
     await next(context);
 });
-// 업무 요청만 제한합니다. 상태 점검과 진단은 별도로 접근할 수 있습니다.
+// Limit business requests. Health checks and diagnostics use separate paths.
 app.Use(async (context, next) =>
 {
     if (context.Request.Path.StartsWithSegments("/api") &&

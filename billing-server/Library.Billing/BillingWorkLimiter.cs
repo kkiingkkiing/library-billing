@@ -1,4 +1,4 @@
-// 과부하 시 스레드를 점유하지 않고 잠깐 기다린 뒤, 처리 여력이 없으면 재시도를 안내합니다.
+// Waits briefly without occupying a thread when overloaded, then asks callers to retry if capacity is unavailable.
 using System.Threading.RateLimiting;
 
 namespace Library.Billing;
@@ -26,7 +26,7 @@ public sealed class BillingWorkLimiter(int permits, int queueLimit, TimeSpan wai
             lease.Dispose();
             throw Busy();
         }
-        // 대기 중 연결이 끊긴 요청은 업무 처리를 시작하지 않습니다.
+        // Requests cancelled while waiting do not start business processing.
         if (cancellation.IsCancellationRequested)
         {
             lease.Dispose();

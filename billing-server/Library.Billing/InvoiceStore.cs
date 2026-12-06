@@ -1,15 +1,30 @@
-// 청구서와 모의 납부를 SQLite에 저장하고 조회합니다.
+// Stores and retrieves invoices and simulated payments in SQLite.
 using Microsoft.Data.Sqlite;
 using System.Globalization;
+using System.Text.Json.Serialization;
 namespace Library.Billing;
 
-// 청구서, 납부 내역, 잔액과 상태를 담는 자료형입니다.
-public record Invoice(int LoanId, string PatronId, string DueDate, string ReturnedDate,
-    int DaysOverdue, decimal Amount, string Currency)
+public sealed record FeePolicy(string Version, int DailyRateCents, int MaximumFeeCents, string Currency)
 {
-    public decimal DailyRate => 0.50m;
-    public decimal MaximumFee => 20m;
-    public string Policy => "toronto-calendar-usd-v1";
+    public static FeePolicy Current { get; } = new("toronto-calendar-usd-v1", 50, 2000, "USD");
+}
+
+// Represents an invoice, its payment, balance, and status.
+public record Invoice(int LoanId, string PatronId, string DueDate, string ReturnedDate,
+    int DaysOverdue, decimal Amount, string Currency,
+    [property: JsonIgnore] string PolicyVersion,
+    [property: JsonIgnore] int DailyRateCents,
+    [property: JsonIgnore] int MaximumFeeCents)
+{
+    public Invoice(int loanId, string patronId, string dueDate, string returnedDate,
+        int daysOverdue, decimal amount, string currency)
+        : this(loanId, patronId, dueDate, returnedDate, daysOverdue, amount, currency,
+            FeePolicy.Current.Version, FeePolicy.Current.DailyRateCents,
+            FeePolicy.Current.MaximumFeeCents) { }
+
+    public decimal DailyRate => DailyRateCents / 100m;
+    public decimal MaximumFee => MaximumFeeCents / 100m;
+    public string Policy => PolicyVersion;
 }
 
 public record Payment(string RequestId, int LoanId, decimal Amount, string Currency, string PaidAt);
@@ -18,7 +33,7 @@ public record InvoiceDetails(Invoice Invoice, Payment? Payment, string IssuedAt)
     public decimal Balance => Payment is null ? Invoice.Amount : 0m;
     public string Status => Invoice.Amount == 0 ? "no_payment_required" : Payment is null ? "unpaid" : "paid";
 }
-// 업무 오류의 상태 코드와 메시지를 전달합니다.
+// Carries a business error's status code and message.
 public sealed class BillingException(int statusCode, string message, int? retryAfterSeconds = null) : Exception(message)
 {
     public int StatusCode => statusCode;
@@ -27,13 +42,14 @@ public sealed class BillingException(int statusCode, string message, int? retryA
 
 public sealed class InvoiceStore : IDisposable
 {
+    private const int CurrentSchemaVersion = 2;
     private readonly string connectionString;
     private readonly BillingWorkLimiter writes = new(1, 256, TimeSpan.FromSeconds(2));
     public string SqliteVersion { get; }
     public string JournalMode { get; }
     public long QueuedWrites => writes.Statistics?.CurrentQueuedCount ?? 0;
     public void Dispose() => writes.Dispose();
-    // DB 상태 점검입니다. 파일이 없어도 새 DB를 만들지 않습니다.
+    // Checks database health without creating a missing file.
     public void CheckHealth()
     {
         using var connection = new SqliteConnection(new SqliteConnectionStringBuilder(connectionString)
@@ -44,7 +60,7 @@ public sealed class InvoiceStore : IDisposable
         command.CommandTimeout = 2;
         command.ExecuteScalar();
     }
-    // DB와 테이블을 준비합니다. 고유 제약으로 중복 청구와 중복 납부를 막습니다.
+    // Prepares the database and tables. Unique constraints prevent duplicate invoices and payments.
     public InvoiceStore(string path)
     {
         connectionString = new SqliteConnectionStringBuilder
@@ -53,10 +69,24 @@ public sealed class InvoiceStore : IDisposable
         using var command = connection.CreateCommand();
         command.CommandText = "SELECT sqlite_version()";
         SqliteVersion = (string)command.ExecuteScalar()!;
-        // WAL은 조회와 쓰기의 충돌을 줄입니다. 쓰기는 여전히 한 번에 하나입니다.
+        // WAL reduces conflicts between reads and writes; writes remain serialized.
         command.CommandText = "PRAGMA journal_mode=WAL";
         JournalMode = (string)command.ExecuteScalar()!;
         if (JournalMode != "wal") throw new InvalidOperationException("Billing requires WAL journal mode.");
+        InitializeSchema(connection);
+    }
+
+    private static void InitializeSchema(SqliteConnection connection)
+    {
+        using var transaction = connection.BeginTransaction(deferred: false);
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "PRAGMA user_version";
+        var version = Convert.ToInt32(command.ExecuteScalar(), CultureInfo.InvariantCulture);
+        if (version > CurrentSchemaVersion)
+            throw new InvalidOperationException($"Database schema version {version} is newer than supported version {CurrentSchemaVersion}.");
+
+        // Schema creation is idempotent and also completes partially initialized databases.
         command.CommandText = """
             CREATE TABLE IF NOT EXISTS invoices (
               loan_id INTEGER PRIMARY KEY, patron_id TEXT NOT NULL,
@@ -71,6 +101,8 @@ public sealed class InvoiceStore : IDisposable
               FOREIGN KEY(loan_id) REFERENCES invoices(loan_id));
             """;
         command.ExecuteNonQuery();
+
+        // Repair databases created before issued_at was added, then record them as schema v1.
         command.CommandText = "PRAGMA table_info(invoices)";
         var hasIssuedAt = false;
         using (var columns = command.ExecuteReader())
@@ -81,12 +113,43 @@ public sealed class InvoiceStore : IDisposable
             command.CommandText = "ALTER TABLE invoices ADD COLUMN issued_at TEXT NOT NULL DEFAULT ''";
             command.ExecuteNonQuery();
         }
-        // 이전 DB에는 확정 시각이 없으므로 반납 날짜 자정 UTC를 기준값으로 둡니다.
         command.CommandText = "UPDATE invoices SET issued_at = substr(returned_date,1,10) || 'T00:00:00Z' WHERE issued_at = ''";
         command.ExecuteNonQuery();
+
+        if (version == 0)
+        {
+            version = 1; // Existing databases without user_version are the current v1 schema.
+            command.CommandText = $"PRAGMA user_version={version}";
+            command.ExecuteNonQuery();
+        }
+
+        while (version < CurrentSchemaVersion)
+        {
+            version++;
+            ApplyMigration(command, version);
+            command.CommandText = $"PRAGMA user_version={version}";
+            command.ExecuteNonQuery();
+        }
+        transaction.Commit();
     }
 
-    // 업무용 DB 연결을 열고 외래 키 검사를 활성화합니다.
+    private static void ApplyMigration(SqliteCommand command, int version)
+    {
+        if (version == 2)
+        {
+            command.CommandText = """
+                ALTER TABLE invoices ADD COLUMN policy_version TEXT NOT NULL DEFAULT 'toronto-calendar-usd-v1';
+                ALTER TABLE invoices ADD COLUMN daily_rate_cents INTEGER NOT NULL DEFAULT 50;
+                ALTER TABLE invoices ADD COLUMN max_fee_cents INTEGER NOT NULL DEFAULT 2000;
+                UPDATE invoices SET policy_version='toronto-calendar-usd-v1', daily_rate_cents=50, max_fee_cents=2000;
+                """;
+            command.ExecuteNonQuery();
+            return;
+        }
+        throw new InvalidOperationException($"No migration is defined for schema version {version}.");
+    }
+
+    // Opens a database connection and enables foreign-key checks.
     private SqliteConnection Open()
     {
         var connection = new SqliteConnection(connectionString);
@@ -94,7 +157,7 @@ public sealed class InvoiceStore : IDisposable
         {
             connection.Open();
             using var command = connection.CreateCommand();
-            // 성능을 위해 납부 확정의 디스크 동기화를 생략하지 않습니다.
+            // Keep disk synchronization enabled when confirming payments.
             command.CommandText = "PRAGMA synchronous=FULL";
             command.ExecuteNonQuery();
             return connection;
@@ -102,28 +165,36 @@ public sealed class InvoiceStore : IDisposable
         catch { connection.Dispose(); throw; }
     }
 
-    // 대출 ID로 청구서를 조회합니다.
+    // Looks up an invoice by loan ID.
     public Invoice? Find(int loanId)
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT * FROM invoices WHERE loan_id = $id";
+        command.CommandText = """
+            SELECT loan_id, patron_id, due_date, returned_date, days_overdue, amount_cents, currency,
+                   policy_version, daily_rate_cents, max_fee_cents
+            FROM invoices WHERE loan_id = $id
+            """;
         command.Parameters.AddWithValue("$id", loanId);
         using var row = command.ExecuteReader();
         return row.Read() ? new(row.GetInt32(0), row.GetString(1), row.GetString(2),
-            row.GetString(3), row.GetInt32(4), row.GetInt64(5) / 100m, row.GetString(6)) : null;
+            row.GetString(3), row.GetInt32(4), row.GetInt64(5) / 100m, row.GetString(6),
+            row.GetString(7), row.GetInt32(8), row.GetInt32(9)) : null;
     }
 
-    // 청구서를 저장합니다. 동시에 같은 요청이 와도 기존 청구서를 덮어쓰지 않습니다.
+    // Saves an invoice without replacing an existing one when duplicate requests arrive.
     public Invoice CreateOrGet(Invoice invoice)
     {
-        if (invoice.Amount < 0 || invoice.Amount > 20 || invoice.Amount * 100 != decimal.Truncate(invoice.Amount * 100))
+        if (invoice.Amount < 0 || invoice.Amount > invoice.MaximumFee || invoice.Amount * 100 != decimal.Truncate(invoice.Amount * 100)
+            || invoice.DailyRateCents < 0 || invoice.MaximumFeeCents < 0 || string.IsNullOrWhiteSpace(invoice.PolicyVersion)
+            || string.IsNullOrWhiteSpace(invoice.Currency))
             throw new BillingException(400, "Invalid invoice amount.");
         using var connection = Open();
         using var command = connection.CreateCommand();
         command.CommandText = """
-            INSERT INTO invoices (loan_id,patron_id,due_date,returned_date,days_overdue,amount_cents,currency,issued_at)
-            VALUES ($id,$patron,$due,$returned,$days,$cents,$currency,$issued)
+            INSERT INTO invoices (loan_id,patron_id,due_date,returned_date,days_overdue,amount_cents,currency,issued_at,
+                                  policy_version,daily_rate_cents,max_fee_cents)
+            VALUES ($id,$patron,$due,$returned,$days,$cents,$currency,$issued,$policy,$rate,$maximum)
             ON CONFLICT(loan_id) DO NOTHING;
             """;
         command.Parameters.AddWithValue("$id", invoice.LoanId);
@@ -134,23 +205,28 @@ public sealed class InvoiceStore : IDisposable
         command.Parameters.AddWithValue("$cents", checked((long)(invoice.Amount * 100m)));
         command.Parameters.AddWithValue("$currency", invoice.Currency);
         command.Parameters.AddWithValue("$issued", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        command.Parameters.AddWithValue("$policy", invoice.PolicyVersion);
+        command.Parameters.AddWithValue("$rate", invoice.DailyRateCents);
+        command.Parameters.AddWithValue("$maximum", invoice.MaximumFeeCents);
         command.ExecuteNonQuery();
         return Find(invoice.LoanId)!;
     }
 
-    // 한 번의 조회로 청구서와 납부를 함께 읽습니다. 미납 청구서도 유지합니다.
+    // Reads invoices and payments in one query, including unpaid invoices.
     private const string DetailsSql = """
         SELECT i.loan_id, i.patron_id, i.due_date, i.returned_date,
                i.days_overdue, i.amount_cents, i.currency, i.issued_at,
+               i.policy_version, i.daily_rate_cents, i.max_fee_cents,
                p.request_id, p.loan_id, p.amount_cents, p.currency, p.paid_at
         FROM invoices AS i LEFT JOIN payments AS p ON p.loan_id = i.loan_id
         """;
 
     private static InvoiceDetails ReadDetails(SqliteDataReader row) => new(
         new(row.GetInt32(0), row.GetString(1), row.GetString(2), row.GetString(3),
-            row.GetInt32(4), row.GetInt64(5) / 100m, row.GetString(6)),
-        row.IsDBNull(8) ? null : new(row.GetString(8), row.GetInt32(9),
-            row.GetInt64(10) / 100m, row.GetString(11), row.GetString(12)),
+            row.GetInt32(4), row.GetInt64(5) / 100m, row.GetString(6),
+            row.GetString(8), row.GetInt32(9), row.GetInt32(10)),
+        row.IsDBNull(11) ? null : new(row.GetString(11), row.GetInt32(12),
+            row.GetInt64(13) / 100m, row.GetString(14), row.GetString(15)),
         row.GetString(7));
 
     public InvoiceDetails? Details(int loanId)
@@ -163,7 +239,7 @@ public sealed class InvoiceStore : IDisposable
         return row.Read() ? ReadDetails(row) : null;
     }
 
-    // 회원 인덱스로 목록을 찾고, 항목마다 다시 DB를 조회하지 않습니다.
+    // Uses the member index to load the list without querying the database for each item.
     public IReadOnlyList<InvoiceDetails> List(string patronId)
     {
         using var connection = Open();
@@ -188,22 +264,25 @@ public sealed class InvoiceStore : IDisposable
         return result;
     }
 
-    // DB의 납부 기록을 코드에서 사용할 자료형으로 변환합니다.
+    // Converts a database payment row to the application model.
     private static Payment ReadPayment(SqliteDataReader row) =>
         new(row.GetString(0), row.GetInt32(1), row.GetInt64(2) / 100m, row.GetString(3), row.GetString(4));
 
-    // 요청 ID로 납부 결과를 확인합니다. 응답을 받지 못했을 때 재확인할 수 있습니다.
+    // Looks up a payment by request ID so a client can check after a missing response.
     public Payment? FindPayment(string requestId)
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT * FROM payments WHERE request_id=$request";
+        command.CommandText = """
+            SELECT request_id, loan_id, amount_cents, currency, paid_at
+            FROM payments WHERE request_id=$request
+            """;
         command.Parameters.AddWithValue("$request", requestId);
         using var row = command.ExecuteReader();
         return row.Read() ? ReadPayment(row) : null;
     }
 
-    // 프로세스 안의 쓰기는 비동기로 순서를 기다린 후 짧게 실행합니다.
+    // Queues in-process writes asynchronously, then keeps each write brief.
     public async Task<Payment> PayAsync(int loanId, string? requestId, decimal amount,
         string? currency, CancellationToken cancellation)
     {
@@ -217,21 +296,24 @@ public sealed class InvoiceStore : IDisposable
         return CreateOrGet(invoice);
     }
 
-    // 입력과 중복 여부를 확인한 뒤 모의 납부를 기록합니다. 실제 결제는 아닙니다.
+    // Validates the request and idempotency key, then records a simulated payment.
     public Payment Pay(int loanId, string? requestId, decimal amount, string? currency)
     {
         if (!Guid.TryParseExact(requestId, "D", out var key) || key == Guid.Empty)
             throw new BillingException(400, "Request ID must be a non-empty UUID.");
         requestId = key.ToString("D");
-        if (amount <= 0 || amount > 20 || amount * 100 != decimal.Truncate(amount * 100) || currency != "USD")
-            throw new BillingException(400, "Use a positive USD amount with at most two decimal places.");
+        if (amount <= 0 || amount * 100 != decimal.Truncate(amount * 100))
+            throw new BillingException(400, "Use a positive amount with at most two decimal places.");
         using var connection = Open();
-        // 확인과 저장을 하나의 트랜잭션으로 처리해 동시 납부를 막습니다.
+        // Checks and saves within one transaction to prevent concurrent payments.
         using var transaction = connection.BeginTransaction(deferred: false);
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        // 같은 요청의 재시도라면 새로 저장하지 않고 기존 영수증을 반환합니다.
-        command.CommandText = "SELECT * FROM payments WHERE request_id=$request";
+        // Returns the original receipt when the same request is retried.
+        command.CommandText = """
+            SELECT request_id, loan_id, amount_cents, currency, paid_at
+            FROM payments WHERE request_id=$request
+            """;
         command.Parameters.AddWithValue("$request", requestId);
         using (var row = command.ExecuteReader())
         {
@@ -245,22 +327,35 @@ public sealed class InvoiceStore : IDisposable
         }
         command.Parameters.Clear();
         command.Parameters.AddWithValue("$id", loanId);
-        command.CommandText = "SELECT amount_cents FROM invoices WHERE loan_id=$id";
-        var storedAmount = command.ExecuteScalar();
-        if (storedAmount is null) throw new BillingException(404, "Invoice not found.");
-        if ((long)storedAmount != (long)(amount * 100))
+        command.CommandText = """
+            SELECT amount_cents, currency, max_fee_cents
+            FROM invoices WHERE loan_id=$id
+            """;
+        using var invoiceRow = command.ExecuteReader();
+        if (!invoiceRow.Read()) throw new BillingException(404, "Invoice not found.");
+        var invoiceAmountCents = invoiceRow.GetInt64(0);
+        var invoiceCurrency = invoiceRow.GetString(1);
+        var maximumFeeCents = invoiceRow.GetInt32(2);
+        invoiceRow.Close();
+        if (amount * 100 > maximumFeeCents || currency != invoiceCurrency)
+            throw new BillingException(400, "Payment must use the invoice currency and stay within its fee policy.");
+
+        if (invoiceAmountCents != (long)(amount * 100))
             throw new BillingException(409, "Pay the exact outstanding amount. Partial payments are not supported.");
         command.CommandText = "SELECT COUNT(*) FROM payments WHERE loan_id=$id";
         if ((long)command.ExecuteScalar()! != 0)
             throw new BillingException(409, "Invoice is already paid. Refresh its status.");
         var payment = new Payment(requestId, loanId, amount, currency, DateTimeOffset.UtcNow.ToString("O"));
-        command.CommandText = "INSERT INTO payments VALUES($request,$id,$cents,$currency,$at)";
+        command.CommandText = """
+            INSERT INTO payments (request_id, loan_id, amount_cents, currency, paid_at)
+            VALUES ($request,$id,$cents,$currency,$at)
+            """;
         command.Parameters.AddWithValue("$request", requestId);
         command.Parameters.AddWithValue("$cents", (long)(amount * 100));
         command.Parameters.AddWithValue("$currency", currency);
         command.Parameters.AddWithValue("$at", payment.PaidAt);
         command.ExecuteNonQuery();
-        // 납부를 확정합니다. 확정 전에 실패하면 변경은 롤백됩니다.
+        // Commits the payment; any earlier failure rolls back the change.
         transaction.Commit();
         return payment;
     }
