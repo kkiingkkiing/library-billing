@@ -346,3 +346,24 @@ def test_wal_busy_payment_recovery(app, billing_url, tmp_path):
     assert first[0] == retry[0] == 200 and first[1] == retry[1]
     assert call('/api/payments/' + body['requestId'])[1] == first[1]
     assert call('/api/invoices/1/details')[1]['balance'] == 0
+
+
+def test_fee_uses_toronto_date_at_midnight(billing_url, app):
+    """C# is the only fee calculator; returns near midnight follow the Toronto calendar date."""
+    def quote_for_return(returned_at):
+        with app.app_context():
+            conn = get_db_connection()
+            conn.execute('UPDATE borrow_records SET due_date=?, return_date=? WHERE id=1',
+                         ('2026-11-20T12:00:00-05:00', returned_at))
+            conn.commit()
+            conn.close()
+        with urlopen(Request(billing_url + '/api/loans/1/quote',
+                             headers={'X-Service-Token': app.config['BILLING_SERVICE_TOKEN']})) as response:
+            return json.load(response)
+
+    # 23:30 in Toronto on the due date is already the next day in UTC; no fee is owed.
+    before = quote_for_return('2026-11-21T04:30:00+00:00')
+    assert (before['assessedDate'], before['daysOverdue'], before['amount']) == ('2026-11-20', 0, 0)
+    # 00:30 in Toronto the next day is one day overdue.
+    after = quote_for_return('2026-11-21T05:30:00+00:00')
+    assert (after['assessedDate'], after['daysOverdue'], after['amount']) == ('2026-11-21', 1, 0.5)

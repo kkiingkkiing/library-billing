@@ -106,7 +106,7 @@ def authorize():
     if path.startswith('/billing-service/api/reports/') and not admin:
         return deny('Administrator access required.')
     # Authorize resource ownership before passing requests to C#.
-    patron_match = re.search(r'/(?:members|loans|late_fee)/(\d{6})(?:/|$)', path)
+    patron_match = re.search(r'/(?:members|loans)/(\d{6})(?:/|$)', path)
     if patron_match and not admin and patron_match[1] != g.user['patron_id']:
         return deny('This record belongs to another member.')
     loan_match = re.fullmatch(r'/api/billing/loans/(\d+)', path) or re.match(r'/billing-service/api/(?:invoices|loans)/(\d+)(?:/|$)', path)

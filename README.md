@@ -35,7 +35,7 @@ The Compose reader has its own worker pool, no published port and a read-only vo
 
 | Concern | Implementation |
 | --- | --- |
-| Calendar-based fee policy | [LateFeeCalculator.cs](billing-server/Library.Billing/LateFeeCalculator.cs): USD 0.50/day, capped at USD 20, Toronto date handling |
+| Calendar-based fee policy | [LateFeeCalculator.cs](billing-server/Library.Billing/LateFeeCalculator.cs) is the only fee calculation: USD 0.50/day, capped at USD 20, Toronto calendar dates. The library server only reports due and return dates. |
 | Invoice and payment consistency | [InvoiceStore.cs](billing-server/Library.Billing/InvoiceStore.cs): integer cents in SQLite, unique invoice per loan, UUID payment keys, immediate transactions, conflict rejection |
 | Integration boundary | [billing_reader.py](library-server/backend/billing_reader.py): restricted read-only service API with a shared credential |
 | Member access | [auth.py](library-server/backend/auth.py), [csrf.py](library-server/backend/csrf.py): ownership checks, server-side sessions and CSRF checks |
