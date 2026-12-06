@@ -309,22 +309,7 @@ public sealed class InvoiceStore : IDisposable
         using var transaction = connection.BeginTransaction(deferred: false);
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.Parameters.AddWithValue("$id", loanId);
-        command.CommandText = """
-            SELECT amount_cents, currency, policy_version, daily_rate_cents, max_fee_cents
-            FROM invoices WHERE loan_id=$id
-            """;
-        using var invoiceRow = command.ExecuteReader();
-        if (!invoiceRow.Read()) throw new BillingException(404, "Invoice not found.");
-        var invoiceAmountCents = invoiceRow.GetInt64(0);
-        var invoiceCurrency = invoiceRow.GetString(1);
-        var maximumFeeCents = invoiceRow.GetInt32(4);
-        invoiceRow.Close();
-        if (amount * 100 > maximumFeeCents || currency != invoiceCurrency)
-            throw new BillingException(400, "Payment must use the invoice currency and stay within its fee policy.");
-
         // Returns the original receipt when the same request is retried.
-        command.Parameters.Clear();
         command.CommandText = """
             SELECT request_id, loan_id, amount_cents, currency, paid_at
             FROM payments WHERE request_id=$request
@@ -341,6 +326,20 @@ public sealed class InvoiceStore : IDisposable
             }
         }
         command.Parameters.Clear();
+        command.Parameters.AddWithValue("$id", loanId);
+        command.CommandText = """
+            SELECT amount_cents, currency, max_fee_cents
+            FROM invoices WHERE loan_id=$id
+            """;
+        using var invoiceRow = command.ExecuteReader();
+        if (!invoiceRow.Read()) throw new BillingException(404, "Invoice not found.");
+        var invoiceAmountCents = invoiceRow.GetInt64(0);
+        var invoiceCurrency = invoiceRow.GetString(1);
+        var maximumFeeCents = invoiceRow.GetInt32(2);
+        invoiceRow.Close();
+        if (amount * 100 > maximumFeeCents || currency != invoiceCurrency)
+            throw new BillingException(400, "Payment must use the invoice currency and stay within its fee policy.");
+
         if (invoiceAmountCents != (long)(amount * 100))
             throw new BillingException(409, "Pay the exact outstanding amount. Partial payments are not supported.");
         command.Parameters.AddWithValue("$id", loanId);
