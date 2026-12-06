@@ -110,6 +110,10 @@ def test_real_dotnet_integration(app, live_url, tmp_path):
 
 @pytest.fixture
 def billing_url(app, live_url, tmp_path):
+    yield from start_billing(app, live_url, tmp_path, BillingServiceToken=app.config['BILLING_SERVICE_TOKEN'])
+
+
+def start_billing(app, live_url, tmp_path, **tokens):
     root = Path(__file__).resolve().parents[1]
     local_sdk = root / '.tools/dotnet/dotnet'
     dotnet = str(local_sdk) if local_sdk.is_file() else 'dotnet'
@@ -118,7 +122,7 @@ def billing_url(app, live_url, tmp_path):
         conn.execute("UPDATE borrow_records SET due_date='2026-11-20', return_date='2026-11-23' WHERE id=1")
         conn.commit()
         conn.close()
-    env = dict(os.environ, LibraryBaseUrl=live_url, BillingServiceToken=app.config['BILLING_SERVICE_TOKEN'],
+    env = dict(os.environ, LibraryBaseUrl=live_url, **tokens,
                BillingDatabase=str(tmp_path / 'ui-billing.db'),
                ASPNETCORE_CONTENTROOT=str(root / 'billing-server/Library.Billing'),
                ASPNETCORE_URLS='http://127.0.0.1:0')
@@ -419,3 +423,24 @@ def test_refund_is_appended_without_changing_payment(billing_url, app):
     assert details['status'] == 'refunded' and details['payment'] == payment and details['invoice']['amount'] == 1.5
     assert call('/api/invoices/1/adjustments', 'POST', dict(refund, adjustmentId=str(uuid.uuid4())))[0] == 409
     assert call('/api/invoices/1/adjustments', 'POST', dict(refund, reason=''))[0] == 400
+
+
+
+def test_split_service_credentials(app, live_url, tmp_path):
+    """Billing accepts only its API credential and reads loans with the library-read credential."""
+    billing = start_billing(app, live_url, tmp_path, BillingApiToken='billing-api-credential',
+                            LibraryReadToken=app.config['LIBRARY_READ_TOKEN'])
+    try:
+        url = next(billing)
+
+        def issue(token):
+            try:
+                with urlopen(Request(url + '/api/invoices/1', method='POST',
+                                     headers={'X-Service-Token': token}), timeout=10) as response:
+                    return response.status
+            except HTTPError as error:
+                return error.code
+        assert issue(app.config['LIBRARY_READ_TOKEN']) == 401
+        assert issue('billing-api-credential') == 200
+    finally:
+        billing.close()

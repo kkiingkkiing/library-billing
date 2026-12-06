@@ -41,10 +41,16 @@ builder.Services.AddSingleton(new InvoiceStore(databasePath));
 builder.Services.AddSingleton<AccessLog>();
 builder.Services.AddHostedService(services => services.GetRequiredService<AccessLog>());
 builder.Services.AddSingleton(_ => new BillingWorkLimiter(128, 2048, TimeSpan.FromSeconds(2)));
+// Separate credentials per direction; both fall back to the legacy shared BillingServiceToken.
+// LibraryReadToken is presented to the library reader; BillingApiToken is required from callers of /api.
+var libraryReadToken = builder.Configuration["LibraryReadToken"] is { Length: > 0 } read ? read
+    : builder.Configuration["BillingServiceToken"] ?? "";
+var billingApiToken = builder.Configuration["BillingApiToken"] is { Length: > 0 } api ? api
+    : builder.Configuration["BillingServiceToken"] ?? "";
 builder.Services.AddHttpClient("library", client =>
 {
     client.BaseAddress = new Uri(builder.Configuration["LibraryBaseUrl"] ?? "http://127.0.0.1:5050/");
-    client.DefaultRequestHeaders.Add("X-Service-Token", builder.Configuration["BillingServiceToken"] ?? "");
+    client.DefaultRequestHeaders.Add("X-Service-Token", libraryReadToken);
     client.Timeout = TimeSpan.FromSeconds(5);
 }).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
 {
@@ -55,6 +61,8 @@ builder.Services.AddHttpClient("library", client =>
 builder.Services.AddRazorPages();
 builder.Services.AddScoped<InvoiceDesk>();
 var app = builder.Build();
+if (billingApiToken.Length > 0 && billingApiToken == libraryReadToken)
+    app.Logger.LogWarning("shared_service_credential: set separate BillingApiToken and LibraryReadToken");
 app.Use(async (context, next) =>
 {
     var supplied = context.Request.Headers["X-Request-ID"].ToString();
@@ -100,7 +108,7 @@ app.Use(async (context, next) =>
 {
     if (context.Request.Path.StartsWithSegments("/api"))
     {
-        var token = builder.Configuration["BillingServiceToken"];
+        var token = billingApiToken;
         var supplied = context.Request.Headers["X-Service-Token"].ToString();
         if (string.IsNullOrEmpty(token) || !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
             System.Text.Encoding.UTF8.GetBytes(token), System.Text.Encoding.UTF8.GetBytes(supplied)))

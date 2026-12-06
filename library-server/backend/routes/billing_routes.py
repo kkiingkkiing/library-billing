@@ -59,7 +59,7 @@ def billing_request(url, method, data=None):
     # Billing records this actor in its audit trail for every invoice, payment and read.
     actor = f"user:{user['id']}:{user['role']}" if user else 'service:library'
     upstream = Request(url, data=data, method=method, headers={
-        'Content-Type': 'application/json', 'X-Service-Token': current_app.config['BILLING_SERVICE_TOKEN'],
+        'Content-Type': 'application/json', 'X-Service-Token': current_app.config['BILLING_API_TOKEN'],
         'X-Request-ID': g.request_id, 'X-Actor': actor})
     try:
         with urlopen(upstream, timeout=7) as response:

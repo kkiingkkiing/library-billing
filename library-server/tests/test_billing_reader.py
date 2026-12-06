@@ -44,5 +44,15 @@ def test_reader_never_creates_missing_database(tmp_path):
 
 def test_reader_requires_service_key(monkeypatch):
     monkeypatch.delenv('BillingServiceToken', raising=False)
-    with pytest.raises(RuntimeError, match='BillingServiceToken'):
+    monkeypatch.delenv('LibraryReadToken', raising=False)
+    with pytest.raises(RuntimeError, match='LibraryReadToken'):
         create_billing_reader()
+
+
+def test_reader_rejects_billing_api_credential(tmp_path):
+    path = tmp_path / 'library.db'
+    create_app({'TESTING': True, 'DATABASE': str(path)})
+    reader = create_billing_reader({'TESTING': True, 'DATABASE': str(path), 'LIBRARY_READ_TOKEN': 'read-token'})
+    client = reader.test_client()
+    assert client.get('/api/billing/loans/1', headers={'X-Service-Token': 'api-token'}).status_code == 401
+    assert client.get('/api/billing/loans/1', headers={'X-Service-Token': 'read-token'}).status_code == 200

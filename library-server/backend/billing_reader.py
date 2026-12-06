@@ -11,13 +11,16 @@ from backend.routes.api_routes import (
 
 def create_billing_reader(config=None):
     app = Flask(__name__, static_folder=None)
+    # The reader holds only the credential billing uses to read loans, never the billing API credential.
     app.config.update(DATABASE=os.environ.get('LIBRARY_DATABASE', DATABASE),
-                      BILLING_SERVICE_TOKEN=os.environ.get('BillingServiceToken', ''))
-    if config:
-        app.config.update(config)
+                      LIBRARY_READ_TOKEN=os.environ.get('LibraryReadToken') or os.environ.get('BillingServiceToken', ''))
+    config = dict(config or {})
+    if 'BILLING_SERVICE_TOKEN' in config:  # legacy shared credential
+        config.setdefault('LIBRARY_READ_TOKEN', config['BILLING_SERVICE_TOKEN'])
+    app.config.update(config)
     app.config['DATABASE_READ_ONLY'] = True
-    if not app.config['BILLING_SERVICE_TOKEN']:
-        raise RuntimeError('BillingServiceToken is required for the internal reader.')
+    if not app.config['LIBRARY_READ_TOKEN']:
+        raise RuntimeError('LibraryReadToken (or legacy BillingServiceToken) is required for the internal reader.')
     from backend.operations import init_operations
     init_operations(app)
 
@@ -27,7 +30,7 @@ def create_billing_reader(config=None):
         if request.path == '/health':
             return
         supplied = request.headers.get('X-Service-Token', '')
-        expected = app.config['BILLING_SERVICE_TOKEN']
+        expected = app.config['LIBRARY_READ_TOKEN']
         if not hmac.compare_digest(supplied.encode(), expected.encode()):
             return jsonify(error='Service credential required.'), 401
 

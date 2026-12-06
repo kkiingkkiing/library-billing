@@ -11,6 +11,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from backend.database import get_db_connection
 
 auth = Blueprint('auth', __name__)
+PASSWORD_METHOD = 'pbkdf2:sha256:600000'
 
 def init_auth(app):
     app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax',
@@ -27,6 +28,11 @@ def init_auth(app):
         except FileExistsError:
             pass
         app.config['BILLING_SERVICE_TOKEN'] = token_path.read_text().strip()
+    # Separate credentials per direction: billing presents LIBRARY_READ_TOKEN to read loans,
+    # the library presents BILLING_API_TOKEN to call billing. Both fall back to the shared legacy token.
+    environ = __import__('os').environ
+    app.config.setdefault('LIBRARY_READ_TOKEN', environ.get('LibraryReadToken') or app.config['BILLING_SERVICE_TOKEN'])
+    app.config.setdefault('BILLING_API_TOKEN', environ.get('BillingApiToken') or app.config['BILLING_SERVICE_TOKEN'])
     with app.app_context():
         conn = get_db_connection()
         conn.execute('''CREATE TABLE IF NOT EXISTS users (
@@ -36,6 +42,10 @@ def init_auth(app):
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
         if 'password' not in {row[1] for row in conn.execute('PRAGMA table_info(users)')}:
             conn.execute('ALTER TABLE users ADD COLUMN password TEXT')
+        # Older local-test accounts stored plaintext passwords; hash them and erase the plaintext.
+        for row in conn.execute('SELECT id, password FROM users WHERE password IS NOT NULL').fetchall():
+            conn.execute("UPDATE users SET password_hash=?, password=NULL WHERE id=?",
+                         (generate_password_hash(row[1], method=PASSWORD_METHOD), row[0]))
         conn.execute('CREATE TABLE IF NOT EXISTS login_sessions (token_hash TEXT PRIMARY KEY, data TEXT NOT NULL, expires_at REAL NOT NULL)')
         conn.execute('CREATE TABLE IF NOT EXISTS login_attempts (ip TEXT NOT NULL, attempted_at REAL NOT NULL)')
         conn.commit()
@@ -66,6 +76,37 @@ def init_auth(app):
 def deny(message, status=403):
     return jsonify(error=message), status
 
+# Billing bridge paths, by the kind of record their ID names. Paths not listed are administrator-only.
+BRIDGE_PATRON = re.compile(r'members/([0-9]{6})/(?:invoices|unbilled)')
+BRIDGE_LOAN = re.compile(r'(?:invoices|loans)/([0-9]+)(?:/details|/payments|/quote)?')
+BRIDGE_OWNER_CHECKED_LATER = re.compile(r'payments/[0-9a-fA-F-]{36}')
+
+
+def check_ownership(patron_id):
+    """Deny a member access to another member's records, using the matched route's own arguments."""
+    args = request.view_args or {}
+    owner, loan_id = args.get('patron_id'), args.get('loan_id')
+    if request.endpoint == 'billing.bridge':
+        path = args.get('path', '')
+        if match := BRIDGE_PATRON.fullmatch(path):
+            owner = match[1]
+        elif match := BRIDGE_LOAN.fullmatch(path):
+            loan_id = int(match[1])
+        elif not BRIDGE_OWNER_CHECKED_LATER.fullmatch(path):
+            return deny('Administrator access required.')
+    if owner is not None and owner != patron_id:
+        return deny('This record belongs to another member.')
+    if loan_id is not None:
+        conn = get_db_connection()
+        try:
+            row = conn.execute('SELECT patron_id FROM borrow_records WHERE id=?', (loan_id,)).fetchone()
+        finally:
+            conn.close()
+        if not row or row['patron_id'] != patron_id:
+            return deny('Loan not available.', 404)
+    return None
+
+
 def authorize():
     g.user = None
     if request.url_rule is None:
@@ -73,7 +114,7 @@ def authorize():
     if request.endpoint == 'health':
         return
     if request.endpoint == 'api.returned_loan_list':
-        token = current_app.config['BILLING_SERVICE_TOKEN']
+        token = current_app.config['LIBRARY_READ_TOKEN']
         if token and hmac.compare_digest(request.headers.get('X-Service-Token', ''), token):
             return
         return deny('Service credential required.', 401)
@@ -87,7 +128,7 @@ def authorize():
     finally:
         conn.close()
     path = request.path
-    token = current_app.config['BILLING_SERVICE_TOKEN']
+    token = current_app.config['LIBRARY_READ_TOKEN']
     internal = bool(token) and hmac.compare_digest(request.headers.get('X-Service-Token',''), token)
     # Service credentials grant only the two read-only integration endpoints.
     if internal and request.method == 'GET' and (re.fullmatch(r'/api/billing/loans/\d+', path)
@@ -106,18 +147,10 @@ def authorize():
     if (path.startswith(('/billing-service/api/reports/', '/billing-service/api/audit/'))
             or re.fullmatch(r'/billing-service/api/invoices/\d+/adjustments', path)) and not admin:
         return deny('Administrator access required.')
-    # Authorize resource ownership before passing requests to C#.
-    patron_match = re.search(r'/(?:members|loans)/(\d{6})(?:/|$)', path)
-    if patron_match and not admin and patron_match[1] != g.user['patron_id']:
-        return deny('This record belongs to another member.')
-    loan_match = re.fullmatch(r'/api/billing/loans/(\d+)', path) or re.match(r'/billing-service/api/(?:invoices|loans)/(\d+)(?:/|$)', path)
-    if loan_match and not admin:
-        conn = get_db_connection()
-        row = conn.execute('SELECT patron_id FROM borrow_records WHERE id=?', (loan_match[1],)).fetchone()
-        conn.close()
-        if not row or row['patron_id'] != g.user['patron_id']:
-            return deny('Loan not available.', 404)
     if not admin:
+        denied = check_ownership(g.user['patron_id'])
+        if denied:
+            return denied
         session['patron_id'] = g.user['patron_id']
 
 @auth.route('/register', methods=['GET', 'POST'])
@@ -144,9 +177,9 @@ def register():
                     patron = str(secrets.randbelow(900000) + 100000)
                     if not conn.execute('SELECT 1 FROM users WHERE patron_id=? UNION SELECT 1 FROM borrow_records WHERE patron_id=?', (patron,patron)).fetchone():
                         break
-                cur = conn.execute('INSERT INTO users(email,password_hash,password,patron_id) VALUES(?,?,?,?)',
-                                   (email, '' if local_test else generate_password_hash(password, method='pbkdf2:sha256:600000'),
-                                    password if local_test else None, patron))
+                # Local test mode relaxes length rules only; passwords are always hashed.
+                cur = conn.execute('INSERT INTO users(email,password_hash,patron_id) VALUES(?,?,?)',
+                                   (email, generate_password_hash(password, method=PASSWORD_METHOD), patron))
                 conn.commit()
                 session.clear()
                 session.update(user_id=cur.lastrowid, patron_id=patron)
@@ -180,8 +213,7 @@ def login():
         if len(request.form.get('password','')) < 10 and not (current_app.config['LOCAL_TEST_AUTH'] and request.remote_addr in ('127.0.0.1', '::1')):
             row = None
         password = request.form.get('password', '')
-        local_test = current_app.config['LOCAL_TEST_AUTH'] and request.remote_addr in ('127.0.0.1', '::1')
-        matches = bool(row) and (row['password'] == password if local_test else check_password_hash(row['password_hash'], password))
+        matches = bool(row) and bool(row['password_hash']) and check_password_hash(row['password_hash'], password)
         if matches:
             session.clear()
             session.update(user_id=row['id'], patron_id=row['patron_id'])

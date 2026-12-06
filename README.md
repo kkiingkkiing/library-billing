@@ -8,10 +8,10 @@ This project started from a Flask library application supplied for a course assi
 
 ## Run locally
 
-Prerequisites: Docker with Compose, and OpenSSL. From the project root, create a service credential only if `.env` does not already exist:
+Prerequisites: Docker with Compose, and OpenSSL. From the project root, create two service credentials only if `.env` does not already exist:
 
 ```sh
-(umask 077; set -C; echo "BILLING_SERVICE_TOKEN=$(openssl rand -hex 32)" > .env)
+(umask 077; set -C; printf 'BILLING_API_TOKEN=%s\nLIBRARY_READ_TOKEN=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env)
 LIBRARY_DEMO_CLOCK=1 docker compose up --build -d --wait --wait-timeout 120
 ```
 
@@ -39,12 +39,12 @@ The Compose reader has its own worker pool, no published port and a read-only vo
 | Invoice and payment consistency | [InvoiceStore.cs](billing-server/Library.Billing/InvoiceStore.cs): integer cents in SQLite, unique invoice per loan, UUID payment keys, immediate transactions, conflict rejection |
 | Audit trail | [AuditTrail.cs](billing-server/Library.Billing/AuditTrail.cs), [AccessLog.cs](billing-server/Library.Billing/AccessLog.cs): append-only `audit_events` table (SQLite triggers reject edits and deletes). Invoice issue and payment events commit in the same transaction as the change, with the signed-in user passed from the library server. Every read of invoices, payments, reports and the audit trail is logged with caller, request ID and status; reads are buffered so a database lock never blocks them, and a full buffer refuses the read. Administrators view a loan's trail at `GET /billing-service/api/audit/loans/{id}`. |
 | Corrections | [InvoiceStore.cs](billing-server/Library.Billing/InvoiceStore.cs) `Adjust`: administrators append a `waiver`, `void` or `refund` with a reason and a UUID key (`POST /billing-service/api/invoices/{id}/adjustments`). Invoice, payment and adjustment rows are never edited or deleted; SQLite triggers enforce it. Voids and waivers apply only before payment, refunds only up to the amount paid, and payments must match the balance after waivers. |
-| Integration boundary | [billing_reader.py](library-server/backend/billing_reader.py): restricted read-only service API with a shared credential |
-| Member access | [auth.py](library-server/backend/auth.py), [csrf.py](library-server/backend/csrf.py): ownership checks, server-side sessions and CSRF checks |
+| Integration boundary | [billing_reader.py](library-server/backend/billing_reader.py): restricted read-only service API. Each direction has its own credential: billing presents `LIBRARY_READ_TOKEN` to read loans, and the library presents `BILLING_API_TOKEN` to call billing. The read-only reader never holds the billing credential. An older `.env` with one `BILLING_SERVICE_TOKEN` still works and billing logs a warning. |
+| Member access | [auth.py](library-server/backend/auth.py), [csrf.py](library-server/backend/csrf.py): ownership checks from each route's own `patron_id` or `loan_id` argument, deny-by-default for billing paths a member is not listed for, server-side sessions and CSRF checks |
 | Deployment | [compose.yaml](compose.yaml): loopback ports, persistent volumes, health checks and bounded logs |
 | Recovery | [operations_service.py](scripts/operations_service.py), [restore_drill.py](scripts/restore_drill.py): SQLite snapshots and isolated restore checks |
 
-The normal registration path hashes passwords. An explicitly enabled, loopback-only local testing mode permits plaintext test passwords; it is not enabled in Compose and must not be used with real credentials.
+Passwords are always stored as PBKDF2 hashes. An explicitly enabled, loopback-only local testing mode only relaxes the length rules; it is not enabled in Compose. Plaintext passwords stored by earlier versions are hashed and erased at startup.
 
 ## Timeout investigation
 

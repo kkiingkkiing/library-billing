@@ -123,7 +123,7 @@ class Operations:
     def dependency_probe(self, containers):
         # Authenticated read-only C# -> reader path, no business data written.
         code = """import urllib.request,json,os
-r=urllib.request.urlopen(urllib.request.Request('http://billing:8080/api/members/000000/unbilled',headers={'X-Service-Token':os.environ['BillingServiceToken'],'X-Request-ID':'operations-probe'}),timeout=8)
+r=urllib.request.urlopen(urllib.request.Request('http://billing:8080/api/members/000000/unbilled',headers={'X-Service-Token':os.environ.get('BillingApiToken') or os.environ['BillingServiceToken'],'X-Request-ID':'operations-probe'}),timeout=8)
 assert r.status==200 and isinstance(json.load(r),list)
 print('ok')
 """

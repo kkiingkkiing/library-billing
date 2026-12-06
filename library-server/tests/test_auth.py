@@ -80,6 +80,11 @@ def test_short_credentials_only_in_local_mode(tmp_path):
     assert register().status_code == 400
     app.config['LOCAL_TEST_AUTH'] = True
     assert register().status_code == 302
+    with app.app_context():
+        conn = get_db_connection()
+        user = conn.execute("SELECT password, password_hash FROM users WHERE email='1'").fetchone()
+        conn.close()
+    assert user['password'] is None and user['password_hash'].startswith('pbkdf2:sha256:')
     client.post('/logout')
     assert client.post('/login', data={'username':'1','password':'1'}).status_code == 302
     client.post('/logout')
@@ -120,3 +125,41 @@ def test_database_session_without_signing_key(tmp_path):
     assert client.get('/my-loans').status_code==302
     client.set_cookie('session','a'*64)
     assert client.get('/my-loans').status_code==302
+
+
+def test_legacy_plaintext_passwords_are_hashed_at_startup(tmp_path):
+    from werkzeug.security import check_password_hash
+    app = create_app({'TESTING': True, 'DATABASE': str(tmp_path/'legacy.db')})
+    with app.app_context():
+        conn = get_db_connection()
+        conn.execute("INSERT INTO users(email,password_hash,password,patron_id) VALUES('old','', 'old-password-1', '777777')")
+        conn.commit()
+        conn.close()
+    app = create_app({'TESTING': True, 'DATABASE': str(tmp_path/'legacy.db')})
+    with app.app_context():
+        conn = get_db_connection()
+        row = conn.execute("SELECT password, password_hash FROM users WHERE email='old'").fetchone()
+        conn.close()
+    assert row['password'] is None and check_password_hash(row['password_hash'], 'old-password-1')
+    assert app.test_client().post('/login', data={'username': 'old', 'password': 'old-password-1'}).status_code == 302
+
+
+def test_ownership_uses_route_arguments_not_id_length(tmp_path):
+    app = create_app({'TESTING': True, 'DATABASE': str(tmp_path/'owner.db')})
+    alice, bob = app.test_client(), app.test_client()
+    signup(alice, 'alice@example.test')
+    signup(bob, 'bob@example.test')
+    with alice.session_transaction() as s:
+        alice_id = s['patron_id']
+    with app.app_context():
+        conn = get_db_connection()
+        # A six-digit loan ID must not be mistaken for a member ID.
+        conn.execute("INSERT INTO borrow_records(id,patron_id,book_id,borrow_date,due_date,return_date) "
+                     "VALUES(123457,?,1,'2026-11-01','2026-11-15','2026-11-18')", (alice_id,))
+        conn.commit()
+        conn.close()
+    assert alice.get('/api/billing/loans/123457').status_code == 200
+    assert bob.get('/api/billing/loans/123457').status_code == 404
+    assert bob.get('/billing-service/api/loans/123457/quote').status_code == 404
+    assert bob.get(f'/api/billing/members/{alice_id}/history').status_code == 403
+    assert alice.get('/billing-service/api/reports/monthly?month=2026-12').status_code == 403

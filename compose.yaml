@@ -18,7 +18,8 @@ services:
     environment:
       LIBRARY_DEMO_CLOCK: ${LIBRARY_DEMO_CLOCK:-0}
       BILLING_BASE_URL: http://billing:8080
-      BillingServiceToken: ${BILLING_SERVICE_TOKEN:?Set BILLING_SERVICE_TOKEN in .env}
+      BillingApiToken: ${BILLING_API_TOKEN:-${BILLING_SERVICE_TOKEN:?Set BILLING_API_TOKEN and LIBRARY_READ_TOKEN in .env}}
+      LibraryReadToken: ${LIBRARY_READ_TOKEN:-${BILLING_SERVICE_TOKEN:?Set BILLING_API_TOKEN and LIBRARY_READ_TOKEN in .env}}
     volumes:
       - library-data:/data
   library-reader:
@@ -30,7 +31,7 @@ services:
     build: ./library-server
     command: ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "1", "--threads", "4", "backend.billing_reader:create_billing_reader()"]
     environment:
-      BillingServiceToken: ${BILLING_SERVICE_TOKEN:?Set BILLING_SERVICE_TOKEN in .env}
+      LibraryReadToken: ${LIBRARY_READ_TOKEN:-${BILLING_SERVICE_TOKEN:?Set BILLING_API_TOKEN and LIBRARY_READ_TOKEN in .env}}
     volumes:
       - library-data:/data:ro
     depends_on:
@@ -55,7 +56,8 @@ services:
       - "127.0.0.1:${BILLING_PORT:-15051}:8080"
     environment:
       LibraryBaseUrl: http://library-reader:5000/
-      BillingServiceToken: ${BILLING_SERVICE_TOKEN:?Set BILLING_SERVICE_TOKEN in .env}
+      BillingApiToken: ${BILLING_API_TOKEN:-${BILLING_SERVICE_TOKEN:?Set BILLING_API_TOKEN and LIBRARY_READ_TOKEN in .env}}
+      LibraryReadToken: ${LIBRARY_READ_TOKEN:-${BILLING_SERVICE_TOKEN:?Set BILLING_API_TOKEN and LIBRARY_READ_TOKEN in .env}}
       LocalPublishedPort: "true"
     volumes:
       - billing-data:/data
