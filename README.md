@@ -79,4 +79,4 @@ This run found that the documented sample page returned 404 because the demo-dat
 
 ## Limits
 
-Local demonstration only; payments are simulated. The host-only demo does not use the separate reader. Internet deployment requires further authentication and deployment review, TLS and secure cookies. Historical local load tests do not establish production capacity. The coursework foundation and original API routes are not claimed as independently authored work. Original course redistribution permission still needs confirmation before publishing this source publicly; no new license is granted here.
+Local demonstration only; payments are simulated. The host-only demo does not use the separate reader. Internet deployment requires further authentication and deployment review, TLS and secure cookies. Historical local load tests do not establish production capacity. The coursework foundation and original API routes are not claimed as independently authored work. Permission to redistribute the course-provided foundation publicly has been confirmed. This repository does not grant a broader software license.
