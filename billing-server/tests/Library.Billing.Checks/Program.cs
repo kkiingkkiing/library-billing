@@ -90,7 +90,8 @@ try
     Check(LateFeeCalculator.Calculate(due, due.AddDays(100), changedPolicy).Amount == 30m
         && store.Find(1) is { Policy: "toronto-calendar-usd-v1", DailyRate: 0.50m, MaximumFee: 20m },
         "issued invoice retains its v1 policy after a newer policy is used");
-    using (var invoiceJson = JsonDocument.Parse(JsonSerializer.Serialize(store.Find(1))))
+    using (var invoiceJson = JsonDocument.Parse(JsonSerializer.Serialize(
+        store.Find(1), new JsonSerializerOptions(JsonSerializerDefaults.Web))))
         Check(invoiceJson.RootElement.TryGetProperty("dailyRate", out _)
             && invoiceJson.RootElement.TryGetProperty("maximumFee", out _)
             && invoiceJson.RootElement.TryGetProperty("policy", out _),
