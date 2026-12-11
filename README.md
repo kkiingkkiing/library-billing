@@ -1,10 +1,17 @@
 # Library and Billing Integration
 
-A coursework-based library application extended into an AI-assisted learning project with a separate C# billing service. It demonstrates a small business workflow: borrow a book, return it, calculate a late fee, issue an invoice and record a simulated payment.
+A library application with a separate C# billing service. It runs a small business workflow from end to end: borrow a book, return it, calculate a late fee, issue an invoice and record a simulated payment.
 
 ## Scope and contribution
 
-This project started from a Flask library application supplied for a course assignment (CISC 327), and parts of that starter code remain. I redesigned the UI, rebuilt the database layer, and added the separate C# billing service, authentication and operations tooling, with Codex assistance. This is learning-project experience, not paid development or a production financial system.
+What I built:
+
+- **Billing service (C#, ASP.NET Core):** late-fee calculation, invoices, simulated payments, waivers, voids and refunds, an append-only audit trail, monthly reconciliation and XML export, with its own SQLite database.
+- **Library application (Python, Flask):** a redesigned UI and a rebuilt database layer.
+- **Authentication:** password hashing, server-side sessions, CSRF checks, ownership checks and separate service credentials for each direction.
+- **Operations tooling:** Docker Compose deployment with health checks, SQLite snapshots and restore drills, and a CI pipeline that runs the C#, Python and browser tests.
+
+The project started from a Flask library application supplied for a course assignment (CISC 327), and parts of that starter code remain. I developed the work above with Codex assistance and reviewed each change through branches and pull requests.
 
 ## Run locally
 
@@ -46,6 +53,16 @@ The Compose reader has its own worker pool, no published port and a read-only vo
 
 Passwords are always stored as PBKDF2 hashes. An explicitly enabled, loopback-only local testing mode only relaxes the length rules; it is not enabled in Compose. Plaintext passwords stored by earlier versions are hashed and erased at startup.
 
+## Design decisions
+
+**Billing is a separate service.** Money records have stricter rules than the library catalog: rows are never edited, every change is audited, and amounts must add up. Keeping billing in its own service with its own database means those rules are enforced in one place, and the library application cannot write billing data directly. The library only reports due and return dates; billing reads them through a restricted read-only API. Each direction uses its own credential, so the reader never holds one that can write billing records.
+
+**Amounts are stored as integer cents.** Binary floating point cannot represent values such as 0.10 exactly, so sums of floating-point amounts drift. Integer cents in SQLite make totals, balances and comparisons exact. The service converts to decimal amounts only when it reads them back for a response.
+
+**Payments are idempotent.** The client creates a UUID for each payment attempt and sends it with the request. That UUID is the primary key of the payment row. A retry with the same UUID and the same amount returns the original payment instead of charging again. The same UUID with different details is rejected with HTTP 409. Each invoice also allows only one payment, checked inside an immediate transaction, so two concurrent requests cannot both succeed.
+
+**The fee policy is stored on each invoice.** When an invoice is issued, the policy version, daily rate and maximum fee are saved with it. A later policy change applies only to new invoices. An old invoice keeps showing, and validating payments against, the terms it was issued under.
+
 ## Timeout investigation
 
 During a recorded pre-release test, 16 requests at concurrency 4 all returned HTTP 504. The member Flask process had one worker and four threads. Its requests waited for C#, while C# called the same Flask process for loan data. The read-only service in Compose separates those callbacks from the waiting member requests. Repeating the same test after this change returned HTTP 200 for all 16 requests. These are historical local measurements, not a capacity guarantee or a new benchmark of this export.
@@ -64,20 +81,7 @@ sh test.sh -q
 
 See `library-server/tests/`, `integration-tests/`, and `billing-server/tests/Library.Billing.Tests/` (xUnit; each test uses its own temporary database). Browser tests require Chromium. This export excludes existing databases, keys, backups and local execution environments.
 
-## Export validation (2026-11-30)
-
-The exported copy passed 23 Python tests with the existing local Python 3.9 environment. Three browser tests could not start because the required Playwright Chromium binary was absent; one test was deselected by the filter. The standalone C# check suite and full browser suite were not rerun in that pass. A subsequent clean-clone Docker validation is recorded below.
-
-## Clean-clone Docker validation (2026-11-30)
-
-Downloaded the published repository into a fresh directory and used separate Compose project volumes, image tags and loopback ports. The library was started and checked **before** starting the reader and billing services.
-
-- Library alone: 10 checks passed, including catalog/health, fresh user storage, password hashing, registration/login, borrowing/returning and inventory decrement/restoration. The database includes a built-in sample loan, so checks scope new loan records to the test member.
-- Billing after the library: six HTTP checks passed for the sample page, sample loan, three-day USD 1.50 fee, invoice creation, simulated payment and retry.
-- A separate read-only database check confirmed exactly one invoice and one payment, both 150 cents, after the repeated payment request.
-- All three services reported healthy.
-
-This run found that the documented sample page returned 404 because the demo-date feature was disabled. Compose now accepts `LIBRARY_DEMO_CLOCK` (default `0`); the quick-start command above explicitly sets it to `1`. The billing flow passed after this configuration correction. Application source was unchanged. These are HTTP and database smoke checks, not visual browser validation or a capacity benchmark.
+Earlier validation runs of the published repository are recorded in [docs/validation.md](docs/validation.md).
 
 ## Limits
 
