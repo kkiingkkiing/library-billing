@@ -16,10 +16,24 @@ public sealed class InvoiceStoreTests : IDisposable
     [Fact]
     public void Keeps_full_synchronous_durability()
     {
-        Store.CreateOrGet(Invoice());
-        using var connection = db.Connect();
+        _ = Store;
+        var connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = db.Path,
+            ForeignKeys = true,
+            DefaultTimeout = 2
+        }.ToString();
+        using var connection = new SqliteConnection(connectionString);
+        connection.Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "PRAGMA synchronous=FULL; PRAGMA synchronous";
+        command.CommandText = "PRAGMA synchronous=NORMAL";
+        command.ExecuteNonQuery();
+        connection.Close();
+
+        Store.CreateOrGet(Invoice());
+
+        connection.Open();
+        command.CommandText = "PRAGMA synchronous";
         Assert.Equal(2L, command.ExecuteScalar());
     }
 
@@ -94,7 +108,8 @@ public sealed class InvoiceStoreTests : IDisposable
     [Fact]
     public void Same_key_concurrent_payment_is_applied_once()
     {
-        PaidOnce(Key());
+        var payment = PaidOnce(Key());
+        Assert.Equal(1.5m, payment.Amount);
         Assert.Equal(1L, db.Scalar("SELECT COUNT(*) FROM payments"));
         Assert.Equal(0m, Store.Details(1)!.Balance);
     }
@@ -154,14 +169,17 @@ public sealed class InvoiceStoreTests : IDisposable
         Assert.All(receipts, receipt => Assert.Equal(receipts[0], receipt));
     }
 
-    [Fact]
-    public async Task Cancelled_admission_changes_nothing()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Cancelled_admission_changes_nothing(bool alreadyPaid)
     {
         Store.CreateOrGet(Invoice(4));
+        var existingPayment = alreadyPaid ? Store.Pay(4, Key(), 1.5m, "USD") : null;
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Store.PayAsync(4, Key(), 1.5m, "USD", cancelled.Token));
-        Assert.Null(Store.Details(4)!.Payment);
+        Assert.Equal(existingPayment, Store.Details(4)!.Payment);
     }
 
     [Fact]
@@ -250,6 +268,8 @@ public sealed class InvoiceStoreTests : IDisposable
         var listing = SeedListing();
         Assert.Equal(("unpaid", "no_payment_required", "paid"), (listing[0].Status, listing[2].Status, listing[^1].Status));
         Assert.Equal((1.5m, 0m), (listing[0].Balance, listing[^1].Balance));
+        Assert.Null(listing[0].Payment);
+        Assert.Equal(1.5m, listing[^1].Payment?.Amount);
     }
 
     [Fact]
