@@ -36,7 +36,7 @@ public class IndexModel(InvoiceDesk desk, InvoiceStore store) : PageModel
             if (Selected is null) return BadRequest();
             if (issue)
             {
-                await desk.Issue(loan.Value, ct);
+                await desk.Issue(loan.Value, "local-admin-page", ct);
                 return RedirectToPage(new { loan });
             }
             Fee = store.Find(loan.Value);

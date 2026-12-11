@@ -17,7 +17,10 @@ def test_real_dotnet_integration(app, live_url, tmp_path):
     local_sdk = root / '.tools/dotnet/dotnet'
     dotnet = str(local_sdk) if local_sdk.is_file() else 'dotnet'
     if not (root / 'billing-server/Library.Billing/bin/Debug/net10.0/Library.Billing.dll').exists():
-        pytest.skip('Build billing-server/Library.Billing before running the integration test.')
+        message = 'Build billing-server/Library.Billing before running the integration test.'
+        if os.environ.get('CI'):
+            pytest.fail(message)  # never let CI pass by silently skipping the real C# integration
+        pytest.skip(message)
     with app.app_context():
         conn = get_db_connection()
         conn.execute("UPDATE borrow_records SET due_date='2026-11-20T12:00:00', return_date='2026-11-23T12:00:00' WHERE id=1")
@@ -110,6 +113,10 @@ def test_real_dotnet_integration(app, live_url, tmp_path):
 
 @pytest.fixture
 def billing_url(app, live_url, tmp_path):
+    yield from start_billing(app, live_url, tmp_path, BillingServiceToken=app.config['BILLING_SERVICE_TOKEN'])
+
+
+def start_billing(app, live_url, tmp_path, **tokens):
     root = Path(__file__).resolve().parents[1]
     local_sdk = root / '.tools/dotnet/dotnet'
     dotnet = str(local_sdk) if local_sdk.is_file() else 'dotnet'
@@ -118,7 +125,7 @@ def billing_url(app, live_url, tmp_path):
         conn.execute("UPDATE borrow_records SET due_date='2026-11-20', return_date='2026-11-23' WHERE id=1")
         conn.commit()
         conn.close()
-    env = dict(os.environ, LibraryBaseUrl=live_url, BillingServiceToken=app.config['BILLING_SERVICE_TOKEN'],
+    env = dict(os.environ, LibraryBaseUrl=live_url, **tokens,
                BillingDatabase=str(tmp_path / 'ui-billing.db'),
                ASPNETCORE_CONTENTROOT=str(root / 'billing-server/Library.Billing'),
                ASPNETCORE_URLS='http://127.0.0.1:0')
@@ -341,8 +348,102 @@ def test_wal_busy_payment_recovery(app, billing_url, tmp_path):
             assert writer.execute('SELECT COUNT(*) FROM payments').fetchone()[0] == 0
         finally:
             writer.rollback()
+    # The read made while the database was locked is still recorded once the lock clears.
+    assert any(e['action'] == 'read /api/invoices/{loanId:int}/details' and e['status'] == 200
+               for e in call('/api/audit/loans/1')[1])
     first = call('/api/invoices/1/payments', 'POST', body)
     retry = call('/api/invoices/1/payments', 'POST', body)
     assert first[0] == retry[0] == 200 and first[1] == retry[1]
     assert call('/api/payments/' + body['requestId'])[1] == first[1]
     assert call('/api/invoices/1/details')[1]['balance'] == 0
+
+
+def test_fee_uses_toronto_date_at_midnight(billing_url, app):
+    """C# is the only fee calculator; returns near midnight follow the Toronto calendar date."""
+    def quote_for_return(returned_at):
+        with app.app_context():
+            conn = get_db_connection()
+            conn.execute('UPDATE borrow_records SET due_date=?, return_date=? WHERE id=1',
+                         ('2026-11-20T12:00:00-05:00', returned_at))
+            conn.commit()
+            conn.close()
+        with urlopen(Request(billing_url + '/api/loans/1/quote',
+                             headers={'X-Service-Token': app.config['BILLING_SERVICE_TOKEN']})) as response:
+            return json.load(response)
+
+    # 23:30 in Toronto on the due date is already the next day in UTC; no fee is owed.
+    before = quote_for_return('2026-11-21T04:30:00+00:00')
+    assert (before['assessedDate'], before['daysOverdue'], before['amount']) == ('2026-11-20', 0, 0)
+    # 00:30 in Toronto the next day is one day overdue.
+    after = quote_for_return('2026-11-21T05:30:00+00:00')
+    assert (after['assessedDate'], after['daysOverdue'], after['amount']) == ('2026-11-21', 1, 0.5)
+
+
+def test_audit_trail_records_actor_for_writes_and_reads(billing_url, app):
+    def call(path, method='GET', body=None, actor='user:42:admin'):
+        request = Request(billing_url + path, method=method,
+                          data=json.dumps(body).encode() if body is not None else None,
+                          headers={'Content-Type': 'application/json', 'X-Actor': actor,
+                                   'X-Service-Token': app.config['BILLING_SERVICE_TOKEN']})
+        with urlopen(request, timeout=10) as response:
+            return json.load(response)
+
+    call('/api/invoices/1', 'POST', actor='user:7:member')
+    assert call('/api/invoices/1/details')['issuedBy'] == 'user:7:member'
+    request_id = str(uuid.uuid4())
+    call('/api/invoices/1/payments', 'POST', dict(requestId=request_id, amount=1.5, currency='USD'), actor='user:7:member')
+    call('/api/invoices/1', actor='not a valid actor')
+    events = call('/api/audit/loans/1')
+    summary = [(e['actor'], e['action']) for e in events]
+    assert summary == [('user:7:member', 'invoice.issued'),
+                       ('user:42:admin', 'read /api/invoices/{loanId:int}/details'),
+                       ('user:7:member', 'payment.recorded'),
+                       ('service:unidentified', 'read /api/invoices/{loanId:int}')]
+    assert events[2]['requestId'] == request_id and events[1]['status'] == 200
+    # Reading the audit trail is itself recorded.
+    assert call('/api/audit/loans/1')[-1]['action'] == 'read /api/audit/loans/{loanId:int}'
+
+
+def test_refund_is_appended_without_changing_payment(billing_url, app):
+    def call(path, method='GET', body=None):
+        request = Request(billing_url + path, method=method,
+                          data=json.dumps(body).encode() if body is not None else None,
+                          headers={'Content-Type': 'application/json', 'X-Actor': 'user:1:admin',
+                                   'X-Service-Token': app.config['BILLING_SERVICE_TOKEN']})
+        try:
+            with urlopen(request, timeout=10) as response:
+                return response.status, json.load(response)
+        except HTTPError as error:
+            return error.code, json.load(error)
+
+    call('/api/invoices/1', 'POST')
+    payment = call('/api/invoices/1/payments', 'POST', dict(requestId=str(uuid.uuid4()), amount=1.5, currency='USD'))[1]
+    refund = dict(adjustmentId=str(uuid.uuid4()), kind='refund', amount=1.5, currency='USD', reason='Book was returned on time')
+    status, created = call('/api/invoices/1/adjustments', 'POST', refund)
+    assert status == 200 and created['createdBy'] == 'user:1:admin'
+    assert call('/api/invoices/1/adjustments', 'POST', refund) == (200, created)
+    details = call('/api/invoices/1/details')[1]
+    assert details['status'] == 'refunded' and details['payment'] == payment and details['invoice']['amount'] == 1.5
+    assert call('/api/invoices/1/adjustments', 'POST', dict(refund, adjustmentId=str(uuid.uuid4())))[0] == 409
+    assert call('/api/invoices/1/adjustments', 'POST', dict(refund, reason=''))[0] == 400
+
+
+
+def test_split_service_credentials(app, live_url, tmp_path):
+    """Billing accepts only its API credential and reads loans with the library-read credential."""
+    billing = start_billing(app, live_url, tmp_path, BillingApiToken='billing-api-credential',
+                            LibraryReadToken=app.config['LIBRARY_READ_TOKEN'])
+    try:
+        url = next(billing)
+
+        def issue(token):
+            try:
+                with urlopen(Request(url + '/api/invoices/1', method='POST',
+                                     headers={'X-Service-Token': token}), timeout=10) as response:
+                    return response.status
+            except HTTPError as error:
+                return error.code
+        assert issue(app.config['LIBRARY_READ_TOKEN']) == 401
+        assert issue('billing-api-credential') == 200
+    finally:
+        billing.close()

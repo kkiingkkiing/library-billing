@@ -8,7 +8,7 @@ public static class InvoiceXml
     public static string Export(IReadOnlyList<InvoiceDetails> invoices, DateTimeOffset? generatedAt = null)
     {
         var root = new XElement("invoices",
-            new XAttribute("schemaVersion", "1.0"),
+            new XAttribute("schemaVersion", "1.1"),
             new XAttribute("generatedAtUtc", (generatedAt ?? DateTimeOffset.UtcNow)
                 .ToUniversalTime().ToString("O", CultureInfo.InvariantCulture)),
             invoices.Select(details => ToElement(details)));
@@ -42,6 +42,18 @@ public static class InvoiceXml
                     payment.Amount.ToString("F2", CultureInfo.InvariantCulture)),
                 new XElement("paidAtUtc", payment.PaidAt)));
 
+        // Schema 1.1 adds appended corrections; the original amount and payment are never rewritten.
+        foreach (var adjustment in details.Adjustments)
+            element.Add(new XElement("adjustment",
+                new XAttribute("adjustmentId", adjustment.AdjustmentId),
+                new XAttribute("kind", adjustment.Kind),
+                new XElement("amount",
+                    new XAttribute("currency", adjustment.Currency),
+                    adjustment.Amount.ToString("F2", CultureInfo.InvariantCulture)),
+                new XElement("reason", adjustment.Reason),
+                new XElement("createdAtUtc", adjustment.CreatedAt),
+                new XElement("createdBy", adjustment.CreatedBy)));
+        element.Add(new XElement("balance", details.Balance.ToString("F2", CultureInfo.InvariantCulture)));
         return element;
     }
 }

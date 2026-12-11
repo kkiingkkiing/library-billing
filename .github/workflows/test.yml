@@ -12,7 +12,7 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-      - run: dotnet run --project billing-server/tests/Library.Billing.Checks
+      - run: dotnet test billing-server/tests/Library.Billing.Tests --logger "console;verbosity=normal"
       - run: pip install -r requirements-dev.txt
       - run: playwright install --with-deps chromium
       - run: pytest -q

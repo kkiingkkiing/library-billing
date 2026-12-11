@@ -37,8 +37,8 @@ def active(patron_id):
 @billing_bp.route('/billing-service/api/<path:path>', methods=['GET', 'POST'])
 def bridge(path):
     allowed = {
-        'GET': r'(members/[0-9]{6}/(invoices|unbilled)|invoices/[0-9]+(/details)?|payments/[0-9a-fA-F-]{36}|loans/[0-9]+/quote|reports/invoices\.xml|reports/monthly)',
-        'POST': r'invoices/[0-9]+(/payments)?',
+        'GET': r'(members/[0-9]{6}/(invoices|unbilled)|invoices/[0-9]+(/details)?|payments/[0-9a-fA-F-]{36}|loans/[0-9]+/quote|reports/invoices\.xml|reports/monthly|audit/loans/[0-9]+)',
+        'POST': r'invoices/[0-9]+(/payments|/adjustments)?',
     }
     if not re.fullmatch(allowed[request.method], path):
         return jsonify(error='Unknown billing operation.'), 404
@@ -55,7 +55,12 @@ def bridge(path):
 
 
 def billing_request(url, method, data=None):
-    upstream = Request(url, data=data, method=method, headers={'Content-Type': 'application/json', 'X-Service-Token': current_app.config['BILLING_SERVICE_TOKEN'], 'X-Request-ID': g.request_id})
+    user = getattr(g, 'user', None)
+    # Billing records this actor in its audit trail for every invoice, payment and read.
+    actor = f"user:{user['id']}:{user['role']}" if user else 'service:library'
+    upstream = Request(url, data=data, method=method, headers={
+        'Content-Type': 'application/json', 'X-Service-Token': current_app.config['BILLING_API_TOKEN'],
+        'X-Request-ID': g.request_id, 'X-Actor': actor})
     try:
         with urlopen(upstream, timeout=7) as response:
             payload = response.read()
